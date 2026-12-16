@@ -2,6 +2,14 @@
 
 This file is a short summary of the verified source history. Full source versions are kept in Git tags; package and verification details are in the corresponding release notes. Real-account use, voice/streaming, tray interaction and Windows restarts are evaluated separately from synthetic tests.
 
+## macos-v0.4 (macOS pre-release; combined download release)
+
+- Support Discord's new macOS layout (seen with 0.0.424), which macos-v0.3 refuses with DSC-E02: Discord.app is a launcher, and Discord itself runs from its data folder. Both apps are verified, only the executables of the running version may use the connection, and Discord's updates are followed in that folder. The older layout keeps working.
+- Keep the connection when Discord updates itself during a session: Discord.app is watched, and the Discord that ShipIt reopens without the proxy is quit, moved to the new version's profile and opened again through the connection. Open Discord after a manual quit follows the update as before.
+- Add the native DA app and menu bar icons.
+- Quit on SIGTERM, such as at logout, instead of hanging.
+- Keep the macOS engine unchanged; its corresponding source remains with `macos-v0.2`. The combined release includes the unchanged Windows v4.23.1 package.
+
 ## v4.23.1 (Windows)
 
 - Recover shortcuts after Windows interrupts a restore staging write. Each retry uses a fresh temporary file, so an empty or partially written file from shutdown cannot block later launches. Existing shortcut validation and conflict protection are retained; unknown staging contents are preserved.
@@ -13,10 +21,6 @@ This file is a short summary of the verified source history. Full source version
 - Verify an established connection to the owned engine when Windows reports an unrecognized TCP listener state, and retry changing TCP tables and delayed owner observations. Per-request ownership checks remain in place before credentials are sent.
 - Temporarily use AboveNormal scheduling priority during sign-in connection preparation, then restore the previous priority. Windows still controls startup ordering.
 - Keep the engine and macOS v0.3 installer unchanged.
-
-## Unreleased (macOS)
-
-- Keep the connection when Discord updates itself during a session: Discord.app is watched, and the Discord that ShipIt reopens without the proxy is quit, moved to the new version's profile and opened again through the connection. Open Discord after a manual quit follows the update as before.
 
 ## macos-v0.3 (macOS pre-release; combined download release)
 

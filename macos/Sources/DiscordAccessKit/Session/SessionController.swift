@@ -11,10 +11,10 @@ import Foundation
 /// 5. Discord must still be closed; the profile gets the session wrapper and its update settings point at the bridge.
 ///
 /// An engine that exits, or a gate or bridge that closes itself, ends the session as disconnecting does. Discord.app is
-/// watched meanwhile: Discord's self-update reopens Discord without the session, and the session follows it
-/// (`followUpdate`). Disconnecting undoes the profile changes if Discord is closed (within a second); otherwise their
-/// journal stays for the next start or `--restore` (SES-E01). Operations run one at a time; disconnecting first ends a
-/// check or download under way.
+/// watched meanwhile, and so is the host version its launcher starts next: Discord's self-update reopens Discord without
+/// the session, and the session follows it (`followUpdate`). Disconnecting undoes the profile changes if Discord is
+/// closed (within a second); otherwise their journal stays for the next start or `--restore` (SES-E01). Operations run
+/// one at a time; disconnecting first ends a check or download under way.
 public final class SessionController {
     public struct Settings {
         /// The engine (`sing-box`) and the attachment download hook both platforms share.
@@ -47,8 +47,8 @@ public final class SessionController {
         }
         /// Whether any Discord runs, before an installation is known.
         var anyRunning: () throws -> Bool = { try !DiscordInstallation.runningProcesses(bundle: nil).isEmpty }
-        /// This user's main processes of `installation` (`Contents/MacOS/Discord`): the Discord ShipIt reopened, not a
-        /// helper still exiting or another Discord.app.
+        /// This user's main processes of `installation` (its host's `Contents/MacOS/Discord`): the Discord that reopened
+        /// after an update, not a helper still exiting or another Discord.app.
         var mainProcesses: (DiscordInstallation) throws -> [pid_t] = { try System.mainProcesses(of: $0) }
         /// Asks Discord to quit: SIGTERM to its main processes, which Electron takes as Quit (Cmd+Q).
         var quit: (DiscordInstallation) throws -> Void = { installation in
@@ -56,7 +56,7 @@ public final class SessionController {
         }
 
         static func mainProcesses(of installation: DiscordInstallation) throws -> [pid_t] {
-            let main = installation.bundle + "/Contents/MacOS/Discord"
+            let main = installation.host + "/Contents/MacOS/Discord"
             return try installation.runningProcesses().filter { ProcessInspector.record(for: $0)?.path == main }
         }
     }
@@ -83,7 +83,11 @@ public final class SessionController {
     /// The wrapper written at connect; an updated Discord gets the same one.
     private var wrapper: SessionWrapper?
     private var engineWatch: DispatchSourceProcess?
-    private var bundleWatch: DispatchSourceFileSystemObject?
+    private var updateWatch: UpdateWatch?
+    /// The host version the session dealt with last, adopted or left alone: the launcher naming it again is no update.
+    private var handledVersion: String?
+    /// Whether a follow-up runs; it watches again when it ends.
+    private var following = false
     private let flags = NSLock()
     private var activeFlag = false
     private var unreapedFlag = false
@@ -105,7 +109,9 @@ public final class SessionController {
     /// session is active, with a short state message. Both are called from the session's threads, `changed` while an
     /// operation runs: neither may block or call the controller.
     public convenience init(settings: Settings, log: @escaping (String) -> Void, changed: @escaping (Bool, String) -> Void) {
-        self.init(settings: settings, system: System(), log: log, changed: changed)
+        var system = System()
+        system.locate = { try DiscordInstallation.locate(path: $0, profile: settings.profile) }
+        self.init(settings: settings, system: system, log: log, changed: changed)
     }
 
     init(settings: Settings, system: System, log: @escaping (String) -> Void, changed: @escaping (Bool, String) -> Void) {
@@ -196,13 +202,16 @@ public final class SessionController {
             // A session that moved during the signature check makes this version stale; another click locates the new one.
             guard prepared == installation else { throw KitError.sessionNotReady() }
             try adopt(current)
+            // The host may have moved to a folder that is not watched yet.
+            if !following { watchForUpdate() }
         }
         try system.launch(current, proxyArguments(observed))
         return "Sent the request to open the official Discord."
     }
 
     /// Discord's self-update (ShipIt) replaces Discord.app and reopens Discord without the session: no proxy argument,
-    /// and no wrapper in the new version's profile. Once the swapped bundle verifies with a new version, that Discord is
+    /// and no wrapper in the new version's profile. With a launcher, the new host is installed beside the running one and
+    /// starts when that one quits, so the session waits for it to quit. Once the new version verifies, that Discord is
     /// asked to quit, the profile changes move to the new version and Discord is opened as Open Discord does. A Discord
     /// that does not return is only adopted, never opened uninvited; one that does not quit is left alone. The waits run
     /// without `operations`, so disconnecting is not held up; the session is checked again before anything changes.
@@ -216,23 +225,24 @@ public final class SessionController {
 
     private func followUpdateCore() {
         operations.lock()
-        guard active, let observed = connection, let installation else {
+        guard active, !following, let observed = connection, let installation else {
             operations.unlock()
             return
         }
+        following = true
         operations.unlock()
         // ShipIt is still swapping the bundle when the watch fires; the signature check fails until it is complete.
-        guard let current = wait(updateWaits.verify, every: 2, for: { try? system.locate(installation.bundle) }) else {
-            finish(installation.bundle, "Discord.app changed but could not be verified; the session keeps version " + installation.version + ".")
-            return
-        }
-        guard current.version != installation.version else {
-            finish(current.bundle, "Discord.app changed; the version is still " + current.version + ".")
-            return
+        guard var current = verified(installation) else { return }
+        if current.host != installation.host, (try? system.mainProcesses(installation))?.isEmpty != true {
+            log("Discord installed " + current.version + "; the session follows it once the open Discord quits.")
+            guard wait(.infinity, every: 1, for: { (try? system.mainProcesses(installation))?.isEmpty == true ? () : nil }) != nil else { return }
+            // The launcher may have been swapped, or a newer host installed, since.
+            guard let latest = verified(installation) else { return }
+            current = latest
         }
         log("Discord was updated to " + current.version + "; the session follows it.")
-        // ShipIt reopens Discord right after the swap; that Discord runs without the session.
-        // ponytail: fixed relaunch wait; a Discord that ShipIt reopens later runs without the session until Open Discord.
+        // Discord reopens right after the update; that Discord runs without the session.
+        // ponytail: fixed relaunch wait; a Discord that reopens later runs without the session until Open Discord.
         var reopen = false
         if wait(updateWaits.relaunch, for: { (try? system.mainProcesses(current))?.isEmpty == false ? () : nil }) != nil {
             // Unless Open Discord moved the session meanwhile: that Discord came through it.
@@ -240,23 +250,24 @@ public final class SessionController {
             let applied = self.installation == current
             operations.unlock()
             if applied {
-                finish(current.bundle, "Open Discord already applied the update.")
+                finish("Open Discord already applied the update.")
                 return
             }
             do {
                 try system.quit(current)
             } catch {
-                finish(current.bundle, ConsoleSession.message(error))
+                finish(ConsoleSession.message(error))
                 return
             }
             guard wait(updateWaits.quit, for: { (try? system.mainProcesses(current))?.isEmpty == true ? () : nil }) != nil else {
-                finish(current.bundle, "The updated Discord did not quit; quit it yourself (Cmd+Q), then choose Open Discord.")
+                finish("The updated Discord did not quit; quit it yourself (Cmd+Q), then choose Open Discord.")
                 return
             }
             reopen = true
         }
         operations.lock()
         defer { operations.unlock() }
+        following = false
         guard active, connection === observed else { return }
         do {
             // Open Discord may have moved the session meanwhile.
@@ -271,22 +282,42 @@ public final class SessionController {
         } catch {
             log(ConsoleSession.message(error))
         }
-        if active { watchBundle(current.bundle) }
+        if active { watchForUpdate() }
+    }
+
+    /// The installation once it verifies as another one than `installation`; otherwise the follow-up is over. Either way
+    /// the version found counts as handled, or, when nothing verified, the one the launcher names.
+    private func verified(_ installation: DiscordInstallation) -> DiscordInstallation? {
+        let found = wait(updateWaits.verify, every: 2, for: { try? system.locate(installation.bundle) })
+        let version = found?.version ?? (try? DiscordInstallation.nextVersion(profile: settings.profile))
+        operations.lock()
+        handledVersion = version ?? handledVersion
+        operations.unlock()
+        guard let current = found else {
+            finish("Discord.app changed but could not be verified; the session keeps version " + installation.version + ".")
+            return nil
+        }
+        guard current != installation else {
+            finish("Discord.app changed; the version is still " + current.version + ".")
+            return nil
+        }
+        return current
     }
 
     /// Ends a follow-up that changed nothing: the watch comes back first, then the reason is logged, so the line means
     /// the watch is back. A canceled session (disconnecting) gets neither; its waits ended early, not by their time.
-    private func finish(_ bundle: String, _ message: String) {
+    private func finish(_ message: String) {
         guard !lifetime.isCanceled else { return }
-        rearm(bundle)
+        rearm()
         log(message)
     }
 
-    /// Watches the bundle again once the follow-up is over, unless the session ended meanwhile.
-    private func rearm(_ bundle: String) {
+    /// Watches for an update again once the follow-up is over, unless the session ended meanwhile.
+    private func rearm() {
         operations.lock()
         defer { operations.unlock() }
-        if active { watchBundle(bundle) }
+        following = false
+        if active { watchForUpdate() }
     }
 
     /// Polls `probe` every `interval` seconds for `seconds` at most; nil when it never answered, or once the session was
@@ -318,6 +349,13 @@ public final class SessionController {
             let next = try DiscordProfileChanges.prepare(profile: settings.profile, version: updated.version, state: settings.state, wrapper: wrapper)
             changes = next
             try next.configure(legacy: bridge.legacyEndpoint, modern: bridge.newEndpoint)
+            if updated.host != installation?.host {
+                do {
+                    try admission?.approve(updated.approvedExecutables)
+                } catch is PeerAdmission.ConfigurationError {
+                    throw KitError.discordUnverified(updated.host)
+                }
+            }
         } catch {
             do {
                 try disconnectCore()
@@ -328,6 +366,7 @@ public final class SessionController {
             throw error
         }
         installation = updated
+        handledVersion = updated.version
         log("Discord was updated to " + updated.version + "; the session now applies to that version.")
     }
 
@@ -365,6 +404,11 @@ public final class SessionController {
         connection?.engine.pid
     }
 
+    /// The executables the gate admits, for tests.
+    var approvedPaths: Set<String>? {
+        admission?.approvedPaths
+    }
+
     private func connectCore() throws {
         try lifetime.check()
         let installation = try system.locate(settings.discordPath)
@@ -385,7 +429,7 @@ public final class SessionController {
         do {
             admission = try PeerAdmission(approved: installation.approvedExecutables, readyTime: Date())
         } catch is PeerAdmission.ConfigurationError {
-            throw KitError.discordUnverified(installation.bundle)
+            throw KitError.discordUnverified(installation.host)
         }
         self.admission = admission
         log("DNS: " + settings.dns.description)
@@ -417,28 +461,32 @@ public final class SessionController {
         self.changes = changes
         try changes.configure(legacy: bridge.legacyEndpoint, modern: bridge.newEndpoint)
         guard connection.engine.isRunning, connection.gate.isAccepting else { throw KitError.engineStopped() }
-        watchBundle(installation.bundle)
+        handledVersion = installation.version
+        watchForUpdate()
     }
 
-    /// Discord's self-update replaces Discord.app (ShipIt) and reopens Discord without the session; the swap is noticed
-    /// here, once, and `followUpdate` watches again when it is done. Must be called with `operations` held.
-    private func watchBundle(_ path: String) {
-        bundleWatch?.cancel()
-        bundleWatch = nil
-        let descriptor = open(path, O_EVTONLY | O_CLOEXEC)
-        guard descriptor >= 0 else {
-            log("Discord.app cannot be watched; after Discord updates itself, quit it and choose Open Discord.")
-            return
-        }
+    /// Discord's self-update replaces Discord.app (ShipIt), or installs a new host for its launcher, and reopens Discord
+    /// without the session. Either is noticed here, once, and `followUpdate` watches again when it is done. Must be called
+    /// with `operations` held.
+    private func watchForUpdate() {
+        updateWatch?.cancel()
+        updateWatch = nil
+        guard let installation else { return }
+        let watch = UpdateWatch { [weak self] in self?.followUpdate() }
+        updateWatch = watch
         // A swap renames or deletes the bundle; writes inside it (a Finder .DS_Store) are not an update.
-        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: [.delete, .rename, .revoke], queue: .global())
-        source.setEventHandler { [weak self, weak source] in
-            source?.cancel()
-            self?.followUpdate()
+        var watched = watch.add(installation.bundle, events: [.delete, .rename, .revoke]) { true }
+        if installation.host != installation.bundle {
+            // The updater swaps the state file inside this folder, also without naming another version. It may have done
+            // so before the watch began, so the first look is taken at once.
+            let namesAnother = { [profile = settings.profile, handledVersion] in
+                guard let next = try? DiscordInstallation.nextVersion(profile: profile) else { return false }
+                return next != handledVersion
+            }
+            watched = watch.add(DiscordInstallation.installState(profile: settings.profile), events: .write, isUpdate: namesAnother) && watched
+            watch.check(namesAnother)
         }
-        source.setCancelHandler { close(descriptor) }
-        bundleWatch = source
-        source.resume()
+        if !watched { log("Discord.app cannot be watched; after Discord updates itself, quit it and choose Open Discord.") }
     }
 
     private func proxy(_ connection: DnsConnection) -> String {
@@ -482,8 +530,8 @@ public final class SessionController {
         lifetime.cancel()
         engineWatch?.cancel()
         engineWatch = nil
-        bundleWatch?.cancel()
-        bundleWatch = nil
+        updateWatch?.cancel()
+        updateWatch = nil
         var deferred = false
         if let changes, let installation {
             if admission?.anyAdmittedRunning == true || !waitForExit(installation) {
@@ -531,5 +579,52 @@ public final class SessionController {
             guard Date() < deadline else { return false }
             usleep(50_000)
         }
+    }
+}
+
+/// Watches files for an update of Discord and reports it once. The sources share a serial queue, so that two of them
+/// changing together still report one update.
+private final class UpdateWatch {
+    private let queue = DispatchQueue(label: "DiscordAccess update watch")
+    private let changed: () -> Void
+    /// Read and written on `queue`.
+    private var sources: [DispatchSourceFileSystemObject] = []
+    private var ended = false
+
+    init(changed: @escaping () -> Void) {
+        self.changed = changed
+    }
+
+    /// Reports an event at `path` that `isUpdate` confirms; false when the path cannot be opened.
+    func add(_ path: String, events: DispatchSource.FileSystemEvent, isUpdate: @escaping () -> Bool) -> Bool {
+        let descriptor = open(path, O_EVTONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: events, queue: queue)
+        source.setEventHandler { [weak self] in self?.report(if: isUpdate) }
+        source.setCancelHandler { close(descriptor) }
+        queue.sync { sources.append(source) }
+        source.resume()
+        return true
+    }
+
+    /// Reports an update that `isUpdate` already finds, without an event.
+    func check(_ isUpdate: @escaping () -> Bool) {
+        queue.async { [weak self] in self?.report(if: isUpdate) }
+    }
+
+    func cancel() {
+        queue.async { self.end() }
+    }
+
+    private func report(if isUpdate: () -> Bool) {
+        guard !ended, isUpdate() else { return }
+        end()
+        changed()
+    }
+
+    private func end() {
+        ended = true
+        sources.forEach { $0.cancel() }
+        sources = []
     }
 }

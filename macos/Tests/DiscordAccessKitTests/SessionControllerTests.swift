@@ -50,10 +50,12 @@ import Testing
         var onRunning: (() -> Void)?
         var onLocate: (() -> Void)?
         var locateFailure: Error?
+        /// What a read of the installation finds instead of `installation`, when it answers.
+        var locateOverride: (() -> DiscordInstallation?)?
         /// Whether the stand-in Discord quits when asked.
         var quitEnds = true
-        /// The main processes of the stand-in bundle, when they differ from whether any Discord runs.
-        var mainProcesses: (() -> [pid_t])?
+        /// The main processes of the stand-in installation, when they differ from whether any Discord runs.
+        var mainProcesses: ((DiscordInstallation) -> [pid_t])?
         static let updated = "0.0.418"
         static let core = "/modules/discord_desktop_core-1/discord_desktop_core/"
 
@@ -61,11 +63,31 @@ import Testing
             fixture = try DiscordProfileChangesTests.Fixture()
             // A Discord.app laid out as the gate expects: each approved executable exists.
             let bundle = fixture.directory.path + "/Discord.app"
+            try Self.fill(bundle)
+            installation = DiscordInstallation(bundle: bundle, version: DiscordProfileChangesTests.version)
+        }
+
+        static func fill(_ bundle: String) throws {
             for executable in DiscordApplication.approvedExecutables(bundle: bundle) {
                 try FileManager.default.createDirectory(atPath: (executable.path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
                 try SafeFileTests.write(executable.path, "", mode: 0o755)
             }
-            installation = DiscordInstallation(bundle: bundle, version: DiscordProfileChangesTests.version)
+        }
+
+        /// Makes Discord.app a launcher whose host is the profile's `app-<version>/Discord.app`.
+        func useLauncher() throws {
+            try FileManager.default.createDirectory(atPath: fixture.profile + "/install-state", withIntermediateDirectories: true)
+            try startNext(installation.version)
+        }
+
+        /// Discord installs `version` beside the running one and names it for the next start, in one step.
+        func startNext(_ version: String) throws {
+            let host = fixture.profile + "/app-" + version + "/Discord.app"
+            try Self.fill(host)
+            installation = DiscordInstallation(bundle: installation.bundle, host: host, version: version)
+            let state = fixture.profile + "/install-state/app.toml"
+            try SafeFileTests.write(state + ".tmp", "next = \"" + version + "\"\n")
+            guard rename(state + ".tmp", state) == 0 else { throw lastPOSIXError() }
         }
 
         func controller() -> SessionController {
@@ -75,7 +97,7 @@ import Testing
                 locate: { [unowned self] _ in
                     onLocate?()
                     if let locateFailure { throw locateFailure }
-                    return installation
+                    return locateOverride?() ?? installation
                 },
                 running: { [weak self] _ in
                     self?.onRunning?()
@@ -83,7 +105,7 @@ import Testing
                 },
                 launch: { [discord] _, arguments in discord.launches.append(arguments) },
                 anyRunning: { [discord] in discord.read() },
-                mainProcesses: { [unowned self] _ in mainProcesses?() ?? (discord.read() ? [1] : []) },
+                mainProcesses: { [unowned self] installation in mainProcesses?(installation) ?? (discord.read() ? [1] : []) },
                 quit: { [unowned self] installation in
                     discord.quits.append(installation.version)
                     if quitEnds { discord.set(false) }
@@ -120,6 +142,17 @@ import Testing
                 SafeFileTests.text(fixture.entry(2)) == DiscordProfileChangesTests.official &&
                 settings?["UPDATE_ENDPOINT"] as? String == "https://updates.discord.com/" && settings?["NEW_UPDATE_ENDPOINT"] == nil &&
                 SafeFileTests.text(fixture.journal) == nil && fixture.leftovers.isEmpty
+        }
+    }
+
+    /// A value the test changes while the session's threads read it.
+    final class Flag {
+        private let lock = NSLock()
+        private var current: Bool
+        init(_ value: Bool) { current = value }
+        var value: Bool {
+            get { lock.withLock { current } }
+            set { lock.withLock { current = newValue } }
         }
     }
 
@@ -391,7 +424,7 @@ import Testing
         try controller.connect()
         try session.update(keepOld: false)
         // No main process of the bundle came back, but some Discord runs.
-        session.mainProcesses = { [] }
+        session.mainProcesses = { _ in [] }
         session.discord.set(true)
         try session.swapBundle()
 
@@ -412,7 +445,7 @@ import Testing
         try controller.connect()
         try session.update(keepOld: false)
         // The reopened Discord never quits; no other Discord runs, so disconnecting restores the profile.
-        session.mainProcesses = { [1] }
+        session.mainProcesses = { _ in [1] }
         try session.swapBundle()
         #expect(waitFor { session.discord.quits.all.isEmpty ? nil : true } == true)
 
@@ -446,6 +479,140 @@ import Testing
         try session.swapBundle()
         usleep(300_000)
         #expect(session.lines.all.count == count && session.untouched)
+    }
+
+    /// With a launcher, an update is installed while the old host runs: the session waits for that host to quit, then
+    /// moves the Discord that came back, and the gate admits the executables of the new host's folder.
+    @Test(.enabled(if: TestEngine.isAvailable))
+    func followsAHostTheLauncherStartsNext() throws {
+        let session = try Session()
+        try session.useLauncher()
+        let old = session.installation
+        let controller = session.controller()
+        defer { try? controller.disconnect() }
+        try controller.connect()
+        #expect(controller.approvedPaths?.allSatisfy { $0.hasPrefix(old.host + "/") } == true)
+
+        let oldRuns = Flag(true)
+        session.mainProcesses = { [discord = session.discord] in $0.host == old.host ? (oldRuns.value ? [1] : []) : (!oldRuns.value && discord.read() ? [2] : []) }
+        session.discord.set(true)
+        try session.update(keepOld: true)
+        try session.startNext(Session.updated)
+        let waiting = "Discord installed " + Session.updated + "; the session follows it once the open Discord quits."
+        #expect(waitFor { session.lines.all.contains(waiting) ? true : nil } == true, "\(session.lines.all.suffix(6))")
+        // Longer than the relaunch and quit waits together.
+        usleep(1_300_000)
+        #expect(session.discord.quits.all.isEmpty && session.discord.launches.all.isEmpty && controller.isActive)
+        #expect(SafeFileTests.text(session.updatedEntry) == DiscordProfileChangesTests.official)
+
+        oldRuns.value = false
+        #expect(waitFor { session.discord.launches.all.first } != nil, "\(session.lines.all.suffix(6))")
+        #expect(session.discord.quits.all == [Session.updated])
+        #expect(SafeFileTests.text(session.updatedEntry)?.hasPrefix(SessionWrapper.marker) == true)
+        #expect(SafeFileTests.text(session.fixture.entry(1)) == DiscordProfileChangesTests.official)
+        #expect(controller.approvedPaths?.allSatisfy { $0.hasPrefix(session.installation.host + "/") } == true)
+        try controller.disconnect()
+        #expect(SafeFileTests.text(session.updatedEntry) == DiscordProfileChangesTests.official && SafeFileTests.text(session.fixture.journal) == nil)
+    }
+
+    /// The launcher's state is rewritten without a new version, or while nothing runs: the first changes nothing, the
+    /// second is adopted. Disconnecting ends the wait for a Discord that stays open.
+    @Test(.enabled(if: TestEngine.isAvailable))
+    func followsTheLaunchersStateOnlyToAnotherVersion() throws {
+        let session = try Session()
+        try session.useLauncher()
+        let controller = session.controller()
+        defer { try? controller.disconnect() }
+        try controller.connect()
+        let count = session.lines.all.count
+        try session.startNext(session.installation.version)
+        usleep(300_000)
+        #expect(session.lines.all.count == count)
+
+        try session.update(keepOld: true)
+        try session.startNext(Session.updated)
+        #expect(waitFor { SafeFileTests.text(session.updatedEntry)?.hasPrefix(SessionWrapper.marker) == true ? true : nil } == true)
+        #expect(session.discord.quits.all.isEmpty && session.discord.launches.all.isEmpty && controller.isActive)
+
+        // The watch is back once the follow-up ended.
+        let adopted = session.installation
+        session.mainProcesses = { $0.host == adopted.host ? [1] : [] }
+        let folder = session.fixture.profile + "/app-0.0.419"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        usleep(200_000)
+        try session.startNext("0.0.419")
+        #expect(waitFor { session.lines.all.contains { $0.hasPrefix("Discord installed 0.0.419;") } ? true : nil } == true, "\(session.lines.all.suffix(6))")
+        try controller.disconnect()
+        #expect(SafeFileTests.text(session.updatedEntry) == DiscordProfileChangesTests.official && SafeFileTests.text(session.fixture.journal) == nil)
+    }
+
+    /// The launcher is swapped first and the next version named while the follow-up still verifies: that version is
+    /// followed once the first follow-up ends.
+    @Test(.enabled(if: TestEngine.isAvailable))
+    func followsAVersionNamedDuringAFollowUp() throws {
+        let session = try Session()
+        try session.useLauncher()
+        let controller = session.controller()
+        defer { try? controller.disconnect() }
+        try controller.connect()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let before = session.installation
+        let first = Flag(true)
+        session.locateOverride = {
+            guard first.value else { return nil }
+            first.value = false
+            entered.signal()
+            release.wait()
+            return before
+        }
+        try session.swapBundle()
+        #expect(entered.wait(timeout: .now() + 5) == .success)
+        try session.update(keepOld: true)
+        try session.startNext(Session.updated)
+        release.signal()
+        #expect(waitFor { SafeFileTests.text(session.updatedEntry)?.hasPrefix(SessionWrapper.marker) == true ? true : nil } == true, "\(session.lines.all.suffix(6))")
+        #expect(controller.isActive)
+    }
+
+    /// A Discord that would not quit is left alone: the launcher's state naming the same version again is no update.
+    @Test(.enabled(if: TestEngine.isAvailable))
+    func doesNotAskADiscordThatStayedOpenToQuitAgain() throws {
+        let session = try Session()
+        try session.useLauncher()
+        session.quitEnds = false
+        let old = session.installation.host
+        let controller = session.controller()
+        defer { try? controller.disconnect() }
+        try controller.connect()
+        session.mainProcesses = { $0.host == old ? [] : [2] }
+        try session.update(keepOld: true)
+        try session.startNext(Session.updated)
+        let notice = "The updated Discord did not quit; quit it yourself (Cmd+Q), then choose Open Discord."
+        #expect(waitFor { session.lines.all.contains(notice) ? true : nil } == true, "\(session.lines.all.suffix(6))")
+        let count = session.lines.all.count
+        try session.startNext(Session.updated)
+        usleep(1_000_000)
+        #expect(session.discord.quits.all == [Session.updated] && session.lines.all.count == count)
+    }
+
+    /// Open Discord can move a session from an app that is its own host to a launcher; the launcher's next version is
+    /// watched from then on.
+    @Test(.enabled(if: TestEngine.isAvailable))
+    func watchesTheLauncherThatOpenDiscordMovedTo() throws {
+        let session = try Session()
+        let controller = session.controller()
+        defer { try? controller.disconnect() }
+        try controller.connect()
+        try FileManager.default.createDirectory(atPath: session.fixture.profile + "/install-state", withIntermediateDirectories: true)
+        try session.update(keepOld: true)
+        try session.startNext(Session.updated)
+        #expect(try controller.openDiscord() == "Sent the request to open the official Discord.")
+        let adopted = session.installation.host
+        #expect(controller.approvedPaths?.allSatisfy { $0.hasPrefix(adopted + "/") } == true)
+        session.mainProcesses = { $0.host == adopted ? [1] : [] }
+        try session.startNext("0.0.419")
+        #expect(waitFor { session.lines.all.contains { $0.hasPrefix("Discord installed 0.0.419;") } ? true : nil } == true, "\(session.lines.all.suffix(6))")
     }
 
     /// Quitting asks the bundle's main process only; its helpers (and any other Discord) are left alone. Engine copies

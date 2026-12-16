@@ -1,6 +1,6 @@
 # DiscordAccess for macOS — design
 
-This document explains how the macOS version works and why. It describes the code released as **macos-v0.2**. The code is the source of truth; code comments cite sections of this document, for example "design 8". Usage is in the [macOS README](../README.md), and a short summary of the trust boundaries is in [SECURITY-NOTES.md](SECURITY-NOTES.md).
+This document explains how the macOS version works and why. It describes the code released as **macos-v0.4**. The code is the source of truth; code comments cite sections of this document, for example "design 8". Usage is in the [macOS README](../README.md), and a short summary of the trust boundaries is in [SECURITY-NOTES.md](SECURITY-NOTES.md).
 
 ## 1. Purpose
 
@@ -34,6 +34,7 @@ Read in October 2026 from the installation on the development Mac and from Disco
 - **Updater:** the code of 0.0.397 read the `USE_NEW_UPDATER` setting as off by default on macOS, but on this Mac it was `true`, and Discord used the same new native updater (`updater.node`) as on Windows. In 0.0.415 the setting is in `OBSOLETED_SETTINGS`, and the new updater is the only one on macOS too. The update and module layout on the Mac is the same as on Windows.
 - **The new updater's network behavior:** it fetches its manifest from `NEW_UPDATE_ENDPOINT` (by default `https://updates.discord.com/`) and downloads with its own HTTPS client, which ignores Chromium's proxy. On the blocked network it failed with "The certificate was not trusted"; Discord on this Mac had not been able to update for months.
 - **Host app update:** the updater downloads the new version into `app-<version>/Discord.app`, and ShipIt installs it over `/Applications/Discord.app`.
+- **Launcher (Discord 0.0.424, seen 2026-12-16):** `/Applications/Discord.app` is now a small launcher with Discord's signature and bundle id. It has `Contents/Resources/launcher.conf` (`channel = "stable"`; its `version` is the launcher's own) and `Contents/Helpers/updater_bootstrap`, but no `build_info.json` and no helper apps. Discord itself, the host, stays in `~/Library/Application Support/discord/app-<version>/Discord.app`, with its own valid signature, `build_info.json` and the four helpers. `install-state/app.toml` (`next = "<version>"`, a key read from the launcher's code) names the host the launcher runs. macos-v0.3 refused this layout with DSC-E02.
 - **Legacy updater (no longer used):** Squirrel.Mac went to the system network. When its check failed, the splash screen retried forever at 10–60 second intervals and never opened the main window (0.0.397 code).
 - **`chromiumSwitches`:** this `settings.json` setting applies switch names only, never values, so `--proxy-server` cannot be passed this way.
 - **Core module:** loaded with `requireNative("discord_desktop_core")`, immediately followed by `core.startup(...)`. The path has the same shape as on Windows: `~/Library/Application Support/discord/app-<version>/modules/discord_desktop_core-<N>/discord_desktop_core/index.js`.
@@ -152,7 +153,7 @@ The app target (`Sources/DiscordAccess`) holds the AppKit menu bar app (`MenuBar
 1. Preliminary checks:
    - Running as root stops here.
    - The single-session lock is taken. If another instance holds it, the new one says it is already running and exits. Reopening the app bundle goes to the running app through Launch Services, and the app shows its status.
-   - `Discord.app` is found and its signature verified.
+   - `Discord.app` is found and its signature verified. If it is a launcher (no `build_info.json`, `launcher.conf` with the stable channel), the host that `install-state/app.toml` names is verified the same way, and its `build_info.json` must hold that version. The host lies in Discord's data folder, so a launcher needs Full Disk Access already here (PRF-E04). A host that is not installed yet gives DSC-E09, a state file that is not recognized PRF-E02.
    - If Discord is open, connecting stops (DSC-E05) and no profile change is made. If the process list cannot be read completely, Discord counts as open (DSC-E04). Copies of Discord in other locations count too, and so does a renamed app running Discord's main or helper executable. A live process that cannot be read counts if the kernel names it Discord (Windows also treats an `Unknown` observation as an obstacle).
    - A recovery journal left by an earlier session is undone.
    - Access to Discord's data folder (Full Disk Access) is checked. Without it, no profile change is made; the user is told why and the relevant page of System Settings opens.
@@ -272,7 +273,7 @@ module.exports = require('./core.asar');
 - Admission criteria:
   - the process belongs to this user;
   - it started after the session became ready (an equal time is accepted);
-  - the real path of its executable (links resolved, letter case as on disk) is one of five files in the selected `Discord.app`: `Discord` and the four `Discord Helper` executables;
+  - the real path of its executable (links resolved, letter case as on disk) is one of five files in the host `Discord.app` (the selected app itself, or the one its launcher starts): `Discord` and the four `Discord Helper` executables;
   - its running code satisfies that file's designated requirement in Discord: its own signing identifier, Developer ID and Team ID `53Q6R32WPB`.
 - Windows also compares the session ID. The macOS counterpart is the user ID: a user has one graphical session at a time, and the same user's SSH sessions are out of scope.
 - An admission is remembered per process instance (process ID, start time, path). At most 256 entries are kept; when the table is full, a new process is refused. Refusals are not remembered. If an admitted process runs the file at the same path again (`exec`), the admission stays and the signature is not checked again; this requires the same user to replace the approved file and is out of scope. The entry is compared before and after the checks, and after the checks the connection's end must still be in the same process.
@@ -375,23 +376,12 @@ module.exports = require('./core.asar');
 - **Reconnecting** deliberately differs from Windows. If the previous session ended keeping only its profile changes (SES-E01), a new session starts and undoes them first; Windows refuses until the app restarts. If the previous session did not close in time, ended with another error or could not reap its engine (DNS-E03), no new engine starts.
 - **Orphaned engine:** an engine left behind by a crash is found at the next launch by this bundle's engine path, the user ID and its parent process (launchd, process ID 1), and stopped.
 - **Profile conflict:** a value the user changed is never overwritten. The operation stops, the recovery journal is kept and the user is told.
-- **Discord update:** the session follows a host update in place. Discord.app is watched (vnode source) while the session runs; when ShipIt swaps the bundle and reopens Discord without the session, the new bundle is verified again, that Discord is asked to quit (SIGTERM to its main process, Electron's Cmd+Q), the profile changes move to the new version and Discord is opened with the proxy. A Discord that does not come back within 10 seconds is only adopted; one that does not quit within 15 seconds is left alone and the log says to quit it and choose Open Discord, which adopts the new version as well. A new version that cannot be wrapped ends the session with the profile restored. No change is made in a profile structure that is not recognized.
+- **Discord update:** the session follows a host update in place. Discord.app is watched (vnode source) while the session runs; when ShipIt swaps the bundle and reopens Discord without the session, the new bundle is verified again, that Discord is asked to quit (SIGTERM to its main process, Electron's Cmd+Q), the profile changes move to the new version and Discord is opened with the proxy. A Discord that does not come back within 10 seconds is only adopted; one that does not quit within 15 seconds is left alone and the log says to quit it and choose Open Discord, which adopts the new version as well. With a launcher, `install-state` is watched as well: the new host is installed while the old one runs, so the session first waits for the old one to quit, without a time limit, and the gate then admits the executables in the new host's folder instead of the old one's. A new version that cannot be wrapped ends the session with the profile restored. No change is made in a profile structure that is not recognized.
 - **Discord opened early:** if Discord opened before the connection was ready, a warning is shown; Discord is not forced to quit.
 
 ## 10. Testing and verification
 
-**Pending local layout fix (2026-10-15, unreleased):** the working changes after macos-v0.2 add legacy-layout
-discovery and an Applications installation hint. Eight new Swift fixture tests cover legacy prepare/recovery, coexistence
-with the new updater, complete validation before writes, the shared entry limit, preserved user edits, rejecting another
-host version, linked/incomplete cores, and recovery of schema-1 records. Journal tampering cases were also extended.
-These tests have **not run**: the current development host is Windows without Swift/Xcode or a connected Mac. A syntax
-parser accepted the four changed Swift files and `git diff --check` passed; neither is a Swift build or a runtime test.
-An attempted run of the 35 Python build-engine tests on Windows ended with 2 failures and 10 errors due to POSIX
-permissions/symlinks, `O_NOFOLLOW`, path semantics and the macOS CA-file location. It is not a passing suite. Run the
-macOS checks in CONTRIBUTING.md on an Apple Silicon Mac before creating a test app; verify both Finder installation
-and the reported PRF-E03 scenario there. The published-release evidence below does not verify these working changes.
-
-- **Swift tests** (`swift test --package-path macos`; 280 tests at macos-v0.2):
+- **Swift tests** (`swift test --package-path macos`; 309 tests at macos-v0.4; the three that read the installed Discord are skipped when its host lies in the data folder and the test process has no Full Disk Access):
   - the engine configuration;
   - the gate policy, with vectors derived from the Windows fixtures;
   - the bridge's path mapping and rewriting;
@@ -415,8 +405,9 @@ and the reported PRF-E03 scenario there. The published-release evidence below do
 | 2026-10-15 | Terminal mode, Discord 0.0.415, Terminal with Full Disk Access | Discord opened from the Dock connected through the wrapper and was fully usable; the gate allowed only Discord domains and refused no owner. The real profile had the expected layout, and the attachment download hook was installed on both launches. A 28.6 MB attachment was downloaded from within Discord through the save dialog. T (the HTTPS checks and the Gateway HELLO) passed. Q undid the profile changes and deleted the journal, without SES-E01. A opened Discord with its arguments, it connected through the gate, and Q undid the changes again. As on Windows, the gate refused Spotify (`api.spotify.com`, `dealer.spotify.com`) and `dc-telemetry.net`. |
 | 2026-10-15 | Menu bar app, ad-hoc signed bundle in `/Applications` | The Full Disk Access alert appeared on first launch and led to System Settings; Terminal's grant did not carry over to the app. After the grant, the app connected by itself, and start at login turned itself on after the first connection (`SMAppService` works with an ad-hoc signature). Discord opened from the menu connected through the gate. "Check connection" passed. Reopening the app reached the running instance, which showed its status. "Quit" undid the changes and deleted the journal, and no process was left. After a `kill -9` of the app, the next launch undid the previous session's changes, stopped the orphaned engine and connected again. Voice chat worked in Discord opened from the Dock (reported by the user; voice UDP goes direct). At registration, launchd ran the login item once (`RunAtLoad`); that second process said DiscordAccess was already running and exited with code 0, which is harmless. |
 | 2026-10-15 | Downloaded release package (quarantined) | After "Open Anyway", macOS ran the app under App Translocation; the quarantined embedded engine started, and the connection came up. |
+| 2026-12-16 | Terminal mode, Discord 0.0.424 with its launcher, local build | The session found and verified the host in the data folder, where macos-v0.3 had stopped with DSC-E02 minutes before. Discord ran from `app-0.0.424/Discord.app`; its main process and `Discord Helper` connected through the bridge and the gate, and the user confirmed that it opened and worked. A host update during a session was not tried live; it is covered by tests with stand-ins. |
 
-The live checks above ran with macos-v0.1. macos-v0.2 changes only the interface text, the hook's messages and the package's file names.
+The live checks of October 2026 ran with macos-v0.1. macos-v0.2 changes only the interface text, the hook's messages and the package's file names.
 
 Not verified live: a real login launch (`--startup`) and "Also open Discord at login"; `--restore` with a real journal; signing with a certificate; macOS 13–26.
 
@@ -435,7 +426,7 @@ Not verified live: a real login launch (`--startup`) and "Also open Discord at l
 | 2a–2c | `ResidentLifecycle`, the AppKit menu bar app and its notifications, `StartupRegistration`, `ResidentPreferences`; bundle id `io.github.alpertknn.DiscordAccess` | Done, verified live |
 | 2d | `build-app.sh`: the bundle with the embedded engine, hook and launch agent; signed with `DISCORDACCESS_SIGN_IDENTITY` or ad hoc; verified with `codesign --strict --deep` and `--verify-package` | Done |
 | 2e | Usage and trust boundary documents | Done |
-| 3 | Release | Pre-releases `macos-v0.1` and `macos-v0.2` (English interface) published (2026-10-15) |
+| 3 | Release | Pre-releases `macos-v0.1` and `macos-v0.2` (English interface) published (2026-10-15); since macos-v0.3 the Mac app is an Installer package in a release combined with the Windows package |
 
 From stage 1e on, each stage was written directly in the repository together with its tests, and an independent critical review checked the security-relevant code.
 
