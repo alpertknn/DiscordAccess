@@ -5,7 +5,7 @@ This document summarizes what the macOS version relies on and what it does not. 
 ## Protected technical boundaries
 
 - **Local gate:** listens only on 127.0.0.1.
-  - It admits processes that run one of the five executables of the selected Discord.app (`Discord` and the four `Discord Helper` apps), started after the session became ready, and that carry Discord's signature (Team ID `53Q6R32WPB`).
+  - It admits processes that run one of the five executables of the selected Discord.app, or of the host its launcher starts (`Discord` and the four `Discord Helper` apps), started after the session became ready, and that carry Discord's signature (Team ID `53Q6R32WPB`).
   - The app's own diagnostic requests are admitted as well.
   - The gate verifies the owner of every connection. It allows only the Discord domains on the Windows allow list and at most 64 connections.
   - Its log holds fixed categories only, never an address, header or body.

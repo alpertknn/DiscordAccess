@@ -8,6 +8,8 @@ A connection helper for the official Discord Stable desktop app you already have
 
 **v4.23.1** (Windows) fixes launches blocked by an empty or partially written shortcut restore file after a Windows restart. Recovery uses a fresh temporary file on each attempt, preserving unknown files and user changes. It retains the connection startup improvements from v4.23 and the existing startup preferences.
 
+**macos-v0.4** works with Discord's new macOS layout (seen with Discord 0.0.424), which v0.3 refuses with DSC-E02, and keeps the connection when Discord updates itself.
+
 `DiscordAccess.exe` prepares the connection; you open Discord from your own desktop or Start menu shortcut. The shortcut's real Discord target is kept; only the session's local proxy arguments are added. No separate Discord or profile copy is created; your existing account is used. No open CMD window is needed.
 
 ## Which file to download
@@ -17,7 +19,7 @@ Every ready-to-run package is on the [latest release page](https://github.com/al
 | Your computer | Download this | Then |
 | --- | --- | --- |
 | Windows 10/11 x64 with .NET Framework 4.8 | **DiscordAccess-v4.23.1.zip** | Extract the whole ZIP into a short, permanent folder and open `DiscordAccess.exe`. |
-| Mac with Apple Silicon (M1 or later), macOS 13 or newer | **DiscordAccess-macos-v0.3-installer.zip** | Extract it and open `DiscordAccess-macos-v0.3-Installer.pkg`. |
+| Mac with Apple Silicon (M1 or later), macOS 13 or newer | **DiscordAccess-macos-v0.4-installer.zip** | Extract it and open `DiscordAccess-macos-v0.4-Installer.pkg`. |
 
 Everything else on the release page is optional. `SHA256SUMS.txt` only checks the two downloads, and GitHub's automatic **Source code (zip)** and **Source code (tar.gz)** entries contain only the source code, not the program. The engine source packages are published with the releases that introduced each engine, [v4.22](https://github.com/alpertknn/DiscordAccess/releases/tag/v4.22) for Windows and [macos-v0.2](https://github.com/alpertknn/DiscordAccess/releases/tag/macos-v0.2) for macOS; you do not need them to run the program.
 
@@ -37,13 +39,13 @@ You can compute the SHA-256 of the downloaded ZIP with `Get-FileHash .\DiscordAc
 
 ## macOS pre-release (Apple Silicon)
 
-Download **DiscordAccess-macos-v0.3-installer.zip** from the [v4.23.1 combined release](https://github.com/alpertknn/DiscordAccess/releases/tag/v4.23.1). This installer retains the exact bytes and [source tag of macos-v0.3](https://github.com/alpertknn/DiscordAccess/tree/macos-v0.3). Extract it and open `DiscordAccess-macos-v0.3-Installer.pkg`.
+Download **DiscordAccess-macos-v0.4-installer.zip** from the [macos-v0.4 combined release](https://github.com/alpertknn/DiscordAccess/releases/tag/macos-v0.4). It is built from the [macos-v0.4 source tag](https://github.com/alpertknn/DiscordAccess/tree/macos-v0.4). Extract it and open `DiscordAccess-macos-v0.4-Installer.pkg`.
 
-- Runs only on Apple Silicon Macs. The v0.3 build was made on macOS 27; no test suite or live Discord session was run for this release build.
+- Runs only on Apple Silicon Macs. The v0.4 build was made on macOS 27. The Swift test suite passed, and a local build of the same code was used with Discord 0.0.424; the final installer itself was not live-tested.
 - The installer places the app in `/Applications`. Quit any older running DiscordAccess before installation.
 - The installer is unsigned, and the app is signed ad hoc and not notarized. If macOS blocks the installer or app, approve that item with **Open Anyway** in System Settings > Privacy & Security after the first opening attempt.
 - Grant the installed app Full Disk Access under System Settings > Privacy & Security > Full Disk Access. If a previous entry remains but access fails, remove it and add `/Applications/DiscordAccess.app` again. The installer cannot grant this permission.
-- v0.3 recognizes both numbered and legacy flat Discord startup-module layouts. This may resolve PRF-E03; the cause on the affected Mac was not confirmed by inspecting its Discord profile.
+- Upgrading from v0.3: install over it, then remove the old DiscordAccess entry under Full Disk Access and add the app again. The old entry looks enabled but does not apply to the new build.
 - It runs in the menu bar. You open Discord from its own icon; your existing account is used.
 
 Setup and usage: [macos/README.md](macos/README.md). Trust boundaries: [macos/docs/SECURITY-NOTES.md](macos/docs/SECURITY-NOTES.md). Design: [macos/docs/DESIGN.md](macos/docs/DESIGN.md). The engine and its pin are unchanged from macos-v0.2; `DiscordAccess-macos-v0.2-engine-source.zip`, published with the [macos-v0.2 release](https://github.com/alpertknn/DiscordAccess/releases/tag/macos-v0.2), contains its corresponding source. If you redistribute the installer, provide that source package and the included license notices as well.

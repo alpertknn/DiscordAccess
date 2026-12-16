@@ -72,9 +72,36 @@ public final class PeerAdmission {
     }
 
     public static let maxExecutables = 16
-    private let approved: [String: String]
-    /// The file names of the approved executables in lower case: a cheap first test before a process path is resolved.
-    private let approvedNames: Set<String>
+    /// The requirement of each approved executable by its path, and their file names in lower case: a cheap first test
+    /// before a process path is resolved.
+    private struct Approved {
+        let requirements: [String: String]
+        let names: Set<String>
+
+        init(_ executables: [ApprovedExecutable]) throws {
+            guard !executables.isEmpty else { throw ConfigurationError.noExecutables }
+            guard executables.count <= maxExecutables else { throw ConfigurationError.tooManyExecutables }
+            for executable in executables {
+                guard executable.path.hasPrefix("/") else { throw ConfigurationError.unsafePath(executable.path) }
+                guard let resolved = realpath(executable.path, nil) else {
+                    throw errno == ENOENT ? ConfigurationError.missingExecutable(executable.path) : ConfigurationError.unsafePath(executable.path)
+                }
+                defer { free(resolved) }
+                guard String(cString: resolved) == executable.path else { throw ConfigurationError.unsafePath(executable.path) }
+            }
+            requirements = Dictionary(executables.map { ($0.path, $0.requirement) }, uniquingKeysWith: { first, _ in first })
+            names = Set(executables.map { fileName($0.path).lowercased() })
+        }
+    }
+
+    /// Its own lock: the admission checks read it with and without `lock` held.
+    private let approvedLock = NSLock()
+    private var approvedValue: Approved
+    private var approved: Approved {
+        approvedLock.lock()
+        defer { approvedLock.unlock() }
+        return approvedValue
+    }
     private let readyMicroseconds: UInt64
     private let uid: uid_t
     private let capacity: Int
@@ -85,21 +112,24 @@ public final class PeerAdmission {
 
     /// Each path must be the real path of an existing executable: matching compares real paths exactly.
     public init(approved executables: [ApprovedExecutable], readyTime: Date, uid: uid_t = getuid(), capacity: Int = 256) throws {
-        guard !executables.isEmpty else { throw ConfigurationError.noExecutables }
-        guard executables.count <= Self.maxExecutables else { throw ConfigurationError.tooManyExecutables }
-        for executable in executables {
-            guard executable.path.hasPrefix("/") else { throw ConfigurationError.unsafePath(executable.path) }
-            guard let resolved = realpath(executable.path, nil) else {
-                throw errno == ENOENT ? ConfigurationError.missingExecutable(executable.path) : ConfigurationError.unsafePath(executable.path)
-            }
-            defer { free(resolved) }
-            guard String(cString: resolved) == executable.path else { throw ConfigurationError.unsafePath(executable.path) }
-        }
-        approved = Dictionary(executables.map { ($0.path, $0.requirement) }, uniquingKeysWith: { first, _ in first })
-        approvedNames = Set(executables.map { fileName($0.path).lowercased() })
+        approvedValue = try Approved(executables)
         readyMicroseconds = UInt64(max(0, readyTime.timeIntervalSince1970 * 1_000_000))
         self.uid = uid
         self.capacity = capacity
+    }
+
+    /// Replaces the approved executables, with the same rules: a Discord update can move them to another folder. A
+    /// process admitted before is refused from then on unless its executable is still approved.
+    public func approve(_ executables: [ApprovedExecutable]) throws {
+        let next = try Approved(executables)
+        approvedLock.lock()
+        approvedValue = next
+        approvedLock.unlock()
+    }
+
+    /// The paths of the approved executables, for tests.
+    var approvedPaths: Set<String> {
+        Set(approved.requirements.keys)
     }
 
     /// Lets this process use the gate, for the controller's own diagnostics.
@@ -168,10 +198,11 @@ public final class PeerAdmission {
     /// run an approved executable; nil when none of them holds it.
     private func holder(clientPort: UInt16, gatePort: UInt16) -> Result<pid_t?, Refusal> {
         guard let pids = ProcessInspector.completeUserProcessIDs(uid: uid) else { return .failure(.unreadable) }
+        let approved = self.approved
         let candidates = [getpid()] + pids.filter { pid in
             guard pid != getpid(), let record = ProcessInspector.record(for: pid),
-                  approvedNames.contains(fileName(record.path).lowercased()) else { return false }
-            return approved[canonicalPath(record.path) ?? ""] != nil
+                  approved.names.contains(fileName(record.path).lowercased()) else { return false }
+            return approved.requirements[canonicalPath(record.path) ?? ""] != nil
         }
         var unreadable = false
         for pid in candidates {
@@ -257,7 +288,7 @@ public final class PeerAdmission {
         guard record.startSeconds > 0, record.startSeconds * 1_000_000 + record.startMicroseconds >= readyMicroseconds else {
             return .failure(.startedBeforeReady)
         }
-        guard let requirement = approved[canonicalPath(record.path) ?? ""] else {
+        guard let requirement = approved.requirements[canonicalPath(record.path) ?? ""] else {
             return .failure(.unapprovedExecutable(fileName(record.path)))
         }
         return .success(requirement)

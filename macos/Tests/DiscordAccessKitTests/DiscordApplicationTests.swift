@@ -4,8 +4,8 @@ import Testing
 @testable import DiscordAccessKit
 
 @Suite struct DiscordApplicationTests {
-    static let installed = "/Applications/Discord.app"
-    static var isInstalled: Bool { FileManager.default.fileExists(atPath: installed + "/Contents/MacOS/Discord") }
+    /// The bundle that holds the installed Discord's executables; skipped when macOS keeps it from the tests.
+    static let host = DiscordInstallationTests.hasDiscord ? DiscordInstallationTests.readable?.host : nil
 
     /// Discord's designated requirement for the executable, read from its signature without validating it: static
     /// validation registers the stapled notarization ticket with syspolicyd and can wait on it for minutes.
@@ -45,8 +45,8 @@ import Testing
     }
 
     /// Each requirement is the installed Discord's own designated requirement for that executable.
-    @Test(.enabled(if: isInstalled)) func requirementsAreTheInstalledDiscordsDesignatedRequirements() {
-        for executable in DiscordApplication.approvedExecutables(bundle: Self.installed) {
+    @Test(.enabled(if: host != nil)) func requirementsAreTheInstalledDiscordsDesignatedRequirements() throws {
+        for executable in DiscordApplication.approvedExecutables(bundle: try #require(Self.host)) {
             let designated = Self.designatedRequirement(executable.path)
             #expect(designated != nil, "\(executable.path)")
             #expect(Self.canonical(executable.requirement) == designated, "\(executable.path)")
@@ -55,14 +55,15 @@ import Testing
 
     /// The connections of a helper missing from the list would be refused silently at run time, so a helper app that
     /// Discord adds or renames must fail this test instead.
-    @Test(.enabled(if: isInstalled)) func approvesEveryExecutableOfTheInstalledApp() throws {
+    @Test(.enabled(if: host != nil)) func approvesEveryExecutableOfTheInstalledApp() throws {
         let files = FileManager.default
-        let contents = Self.installed + "/Contents"
+        let host = try #require(Self.host)
+        let contents = host + "/Contents"
         var executables = try files.contentsOfDirectory(atPath: contents + "/MacOS").map { contents + "/MacOS/" + $0 }
         for helper in try files.contentsOfDirectory(atPath: contents + "/Frameworks") where helper.hasSuffix(".app") {
             let folder = contents + "/Frameworks/" + helper + "/Contents/MacOS"
             executables += try files.contentsOfDirectory(atPath: folder).map { folder + "/" + $0 }
         }
-        #expect(Set(executables) == Set(DiscordApplication.approvedExecutables(bundle: Self.installed).map(\.path)))
+        #expect(Set(executables) == Set(DiscordApplication.approvedExecutables(bundle: host).map(\.path)))
     }
 }

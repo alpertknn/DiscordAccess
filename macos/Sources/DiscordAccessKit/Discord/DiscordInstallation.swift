@@ -6,14 +6,26 @@ import Security
 /// `Discord.app` on a local volume whose path holds no link, with Discord's bundle identifier and executable, the stable
 /// release channel, and a valid signature by Discord's Developer ID (`DiscordApplication.requirement`), its nested code
 /// and every architecture included.
+///
+/// Since Discord 0.0.424 that app is only a launcher. Discord itself, the host, is a second `Discord.app` in the data
+/// folder (`app-<version>/Discord.app`); the launcher runs the version `install-state/app.toml` names. The host must pass
+/// the same checks. An older Discord.app is its own host.
 public struct DiscordInstallation: Equatable, Sendable {
     static let bundleIdentifier = "com.hnc.Discord"
     static let maxMetadataBytes = 1_048_576
 
     /// The real path, in the form processes report (`/Applications/...`, never `/System/Volumes/Data/...`).
     public let bundle: String
+    /// The bundle Discord's processes run from: `bundle` itself, or the one its launcher starts.
+    public let host: String
     /// The host version (`build_info.json`), as in the profile's `app-<version>` folder.
     public let version: String
+
+    init(bundle: String, host: String? = nil, version: String) {
+        self.bundle = bundle
+        self.host = host ?? bundle
+        self.version = version
+    }
 
     /// `/Applications/Discord.app` and `~/Applications/Discord.app`.
     public static var standardLocations: [String] {
@@ -21,33 +33,83 @@ public struct DiscordInstallation: Equatable, Sendable {
     }
 
     /// The installation at `path`, or the one standard location that holds one; more than one is not chosen between.
-    public static func locate(path: String? = nil, candidates: [String] = standardLocations) throws -> DiscordInstallation {
-        if let path { return try verify(bundle: path) }
+    /// `profile` is Discord's data folder, where a launcher's host is.
+    public static func locate(path: String? = nil, candidates: [String] = standardLocations,
+                              profile: String = DiscordProfile.standardRoot) throws -> DiscordInstallation {
+        if let path { return try verify(bundle: path, profile: profile) }
         var status = stat()
-        let found = try candidates.filter { lstat($0, &status) == 0 }.map(verify)
+        let found = try candidates.filter { lstat($0, &status) == 0 }.map { try verify(bundle: $0, profile: profile) }
         guard found.count <= 1 else { throw KitError.discordAmbiguous() }
         guard let installation = found.first else { throw KitError.discordNotFound() }
         return installation
     }
 
-    /// The signature is checked first, so that only Discord's own files are read afterwards.
-    public static func verify(bundle path: String) throws -> DiscordInstallation {
-        let bundle = try processPath(path)
-        let contents = bundle + "/Contents"
-        guard signed(bundle), let info = metadata(contents + "/Info.plist"),
-              let plist = try? PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any],
-              plist["CFBundleIdentifier"] as? String == bundleIdentifier, plist["CFBundleExecutable"] as? String == "Discord",
-              let build = metadata(contents + "/Resources/build_info.json"),
-              let buildInfo = try? JSONSerialization.jsonObject(with: build) as? [String: Any], buildInfo["releaseChannel"] as? String == "stable",
-              let version = buildInfo["version"] as? String, DiscordProfileChanges.validVersion(version) else {
-            throw KitError.discordUnverified(path)
-        }
-        return DiscordInstallation(bundle: bundle, version: version)
+    public static func verify(bundle path: String, profile: String = DiscordProfile.standardRoot) throws -> DiscordInstallation {
+        try verify(bundle: path, profile: profile, signed: signed)
     }
 
-    /// The executables of this Discord.app that may use the gate and the update bridge.
+    /// Each signature is checked first, so that only Discord's own files are read afterwards. Without access to the data
+    /// folder a launcher's host cannot be found (PRF-E04); one that is not there yet is DSC-E09.
+    static func verify(bundle path: String, profile: String, signed: (String) -> Bool) throws -> DiscordInstallation {
+        let bundle = try processPath(path)
+        guard signed(bundle), isDiscord(bundle) else { throw KitError.discordUnverified(path) }
+        if let version = hostVersion(bundle) { return DiscordInstallation(bundle: bundle, version: version) }
+        guard let launcher = metadata(bundle + "/Contents/Resources/launcher.conf"), tomlString("channel", in: launcher) == "stable" else {
+            throw KitError.discordUnverified(path)
+        }
+        guard let version = try nextVersion(profile: profile) else { throw KitError.discordSetupIncomplete() }
+        let host = profile + "/app-" + version + "/Discord.app"
+        var status = stat()
+        guard lstat(host, &status) == 0 else { throw errno == ENOENT ? KitError.discordSetupIncomplete() : SafeFile.failure(errno) }
+        guard try processPath(host) == host, signed(host), isDiscord(host), hostVersion(host) == version else { throw KitError.discordUnverified(host) }
+        return DiscordInstallation(bundle: bundle, host: host, version: version)
+    }
+
+    /// The folder in which Discord's updater names the host version the launcher starts; it replaces the file in one step.
+    static func installState(profile: String) -> String {
+        profile + "/install-state"
+    }
+
+    /// The host version the launcher starts next, or nil when none is installed. A file DiscordAccess does not
+    /// understand is PRF-E02: guessing a version could leave the one that starts without the session.
+    static func nextVersion(profile: String) throws -> String? {
+        guard let bytes = try SafeFile.read(installState(profile: profile) + "/app.toml", limit: maxMetadataBytes) else { return nil }
+        guard let version = tomlString("next", in: Data(bytes)), DiscordProfileChanges.validVersion(version) else { throw KitError.profileUnsupported() }
+        return version
+    }
+
+    /// The string value of a top-level `key`, as Discord writes it (`key = "value"`); nil for any other form, or when
+    /// the key is repeated.
+    private static func tomlString(_ key: String, in data: Data) -> String? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        let values = lines.prefix { !$0.hasPrefix("[") }.compactMap { line -> String? in
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            return parts.count == 2 && parts[0] == key ? parts[1] : nil
+        }
+        guard values.count == 1, let value = values.first, value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") else { return nil }
+        let inner = value.dropFirst().dropLast()
+        return inner.contains { $0 == "\"" || $0 == "\\" } ? nil : String(inner)
+    }
+
+    /// Whether the bundle's Info.plist is Discord (Stable)'s.
+    private static func isDiscord(_ bundle: String) -> Bool {
+        guard let info = metadata(bundle + "/Contents/Info.plist"),
+              let plist = try? PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any] else { return false }
+        return plist["CFBundleIdentifier"] as? String == bundleIdentifier && plist["CFBundleExecutable"] as? String == "Discord"
+    }
+
+    /// The version of a host bundle of the stable channel; nil for a launcher, another channel or an unreadable file.
+    private static func hostVersion(_ bundle: String) -> String? {
+        guard let build = metadata(bundle + "/Contents/Resources/build_info.json"),
+              let buildInfo = try? JSONSerialization.jsonObject(with: build) as? [String: Any], buildInfo["releaseChannel"] as? String == "stable",
+              let version = buildInfo["version"] as? String, DiscordProfileChanges.validVersion(version) else { return nil }
+        return version
+    }
+
+    /// The executables of this Discord that may use the gate and the update bridge.
     public var approvedExecutables: [ApprovedExecutable] {
-        DiscordApplication.approvedExecutables(bundle: bundle)
+        DiscordApplication.approvedExecutables(bundle: host)
     }
 
     /// This user's processes of Discord (`isDiscordProcess`): every copy shares the profile, which may only change while

@@ -17,7 +17,8 @@ public enum DiscordApplication {
             " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"" + teamIdentifier + "\""
     }
 
-    /// The approved executables inside `bundle`, the real path of the selected Discord.app.
+    /// The approved executables inside `bundle`, the real path of the Discord.app that holds them
+    /// (`DiscordInstallation.host`).
     public static func approvedExecutables(bundle: String) -> [ApprovedExecutable] {
         executables.map { ApprovedExecutable(path: bundle + "/" + $0.path, requirement: requirement(identifier: $0.identifier)) }
     }

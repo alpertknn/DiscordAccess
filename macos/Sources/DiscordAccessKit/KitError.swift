@@ -98,6 +98,12 @@ public struct KitError: Error, Equatable, CustomStringConvertible {
             "Spotlight; the connection stays open.")
     }
 
+    /// Discord.app is only a launcher, and the host it starts is not installed yet.
+    static func discordSetupIncomplete() -> KitError {
+        KitError(code: "DSC-E09", message: "Discord has not finished installing itself. Open the official Discord, wait until its window opens, " +
+            "then quit it with Cmd+Q and choose Reconnect in DiscordAccess.")
+    }
+
     /// Discord was open when the session ended, or undoing failed: the journal is kept for the next start or `--restore`.
     static func sessionRestoreDeferred() -> KitError {
         KitError(code: "SES-E01", message: "The connection closed. Quit Discord completely and run DiscordAccess --restore, or open DiscordAccess " +

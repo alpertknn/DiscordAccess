@@ -8,6 +8,17 @@ import Testing
 @Suite struct DiscordInstallationTests {
     static let installed = "/Applications/Discord.app"
     static let hasDiscord = FileManager.default.fileExists(atPath: installed)
+    /// The installed app, unless its host lies in Discord's data folder and macOS keeps that from the tests.
+    static let readable: DiscordInstallation? = {
+        do {
+            return try DiscordInstallation.verify(bundle: installed)
+        } catch let error as KitError where error == KitError.profileAccessDenied() {
+            return nil
+        } catch {
+            Issue.record(error)
+            return nil
+        }
+    }()
 
     /// A bundle that looks like Discord's but is not signed by Discord.
     static func lookalike(in directory: TemporaryDirectory) throws -> String {
@@ -22,11 +33,89 @@ import Testing
         return bundle
     }
 
-    @Test(.enabled(if: DiscordInstallationTests.hasDiscord))
+    /// A launcher (Discord 0.0.424) and the host it starts, in a stand-in data folder.
+    struct Launcher {
+        static let version = "0.0.424"
+        let directory: TemporaryDirectory
+        let bundle: String
+        let profile: String
+        var host: String { profile + "/app-" + Self.version + "/Discord.app" }
+        var state: String { profile + "/install-state/app.toml" }
+
+        init() throws {
+            directory = try TemporaryDirectory()
+            bundle = try lookalike(in: directory)
+            profile = directory.path + "/profile"
+            try FileManager.default.removeItem(atPath: bundle + "/Contents/Resources/build_info.json")
+            try SafeFileTests.write(bundle + "/Contents/Resources/launcher.conf",
+                                    "channel = \"stable\"\nexecutable = \"Discord\"\nrepository = \"https://updates.discord.com/\"\nversion = \"0.1.1\"\n")
+            for folder in ["/install-state", "/app-" + Self.version] {
+                try FileManager.default.createDirectory(atPath: profile + folder, withIntermediateDirectories: true)
+            }
+            try FileManager.default.copyItem(atPath: bundle, toPath: host)
+            try FileManager.default.removeItem(atPath: host + "/Contents/Resources/launcher.conf")
+            try build(version: Self.version)
+            try SafeFileTests.write(state, "next = \"" + Self.version + "\"\n")
+        }
+
+        func build(version: String, channel: String = "stable") throws {
+            try SafeFileTests.write(host + "/Contents/Resources/build_info.json", "{\"releaseChannel\":\"" + channel + "\",\"version\":\"" + version + "\"}")
+        }
+
+        /// Verifies with every bundle but those in `unsigned` taken as signed by Discord.
+        func verify(unsigned: [String] = []) throws -> DiscordInstallation {
+            try DiscordInstallation.verify(bundle: bundle, profile: profile, signed: { !unsigned.contains($0) })
+        }
+    }
+
+    @Test func findsTheHostALauncherStarts() throws {
+        let launcher = try Launcher()
+        let installation = try launcher.verify()
+        #expect(installation == DiscordInstallation(bundle: launcher.bundle, host: launcher.host, version: Launcher.version))
+        #expect(installation.approvedExecutables.count == 5 && installation.approvedExecutables.allSatisfy { $0.path.hasPrefix(launcher.host + "/Contents/") })
+        // A bundle that is its own host needs no data folder.
+        let directory = try TemporaryDirectory()
+        let classic = try Self.lookalike(in: directory)
+        let own = try DiscordInstallation.verify(bundle: classic, profile: "/nonexistent", signed: { _ in true })
+        #expect(own.host == classic && own.version == "0.0.416")
+    }
+
+    @Test func refusesALauncherOrHostThatIsNotDiscords() throws {
+        let launcher = try Launcher()
+        #expect(throws: KitError.discordUnverified(launcher.bundle)) { try launcher.verify(unsigned: [launcher.bundle]) }
+        #expect(throws: KitError.discordUnverified(launcher.host)) { try launcher.verify(unsigned: [launcher.host]) }
+        // The host must be the version the launcher starts, of the stable channel.
+        try launcher.build(version: "0.0.423")
+        #expect(throws: KitError.discordUnverified(launcher.host)) { try launcher.verify() }
+        try launcher.build(version: Launcher.version, channel: "canary")
+        #expect(throws: KitError.discordUnverified(launcher.host)) { try launcher.verify() }
+        try launcher.build(version: Launcher.version)
+        try SafeFileTests.write(launcher.bundle + "/Contents/Resources/launcher.conf", "channel = \"canary\"\n")
+        #expect(throws: KitError.discordUnverified(launcher.bundle)) { try launcher.verify() }
+        // A host behind a link is not followed.
+        let linked = try Launcher()
+        try FileManager.default.moveItem(atPath: linked.host, toPath: linked.directory.path + "/Elsewhere.app")
+        try FileManager.default.createSymbolicLink(atPath: linked.host, withDestinationPath: linked.directory.path + "/Elsewhere.app")
+        #expect(throws: KitError.discordUnverified(linked.host)) { try linked.verify() }
+    }
+
+    @Test func reportsALauncherWithoutAUsableHost() throws {
+        let launcher = try Launcher()
+        for text in ["", "next = 424\n", "next = \"../../evil\"\n", "current = \"0.0.424\"\n", "[old]\nnext = \"0.0.424\"\n", "next = \"0.0.424\"\nnext = \"0.0.425\"\n"] {
+            try SafeFileTests.write(launcher.state, text)
+            #expect(throws: KitError.profileUnsupported(), "\(text)") { try launcher.verify() }
+        }
+        try SafeFileTests.write(launcher.state, "# state\nnext = \"0.0.425\"\n")
+        #expect(throws: KitError.discordSetupIncomplete()) { try launcher.verify() }
+        try FileManager.default.removeItem(atPath: launcher.state)
+        #expect(throws: KitError.discordSetupIncomplete()) { try launcher.verify() }
+    }
+
+    @Test(.enabled(if: DiscordInstallationTests.hasDiscord && DiscordInstallationTests.readable != nil))
     func verifiesTheInstalledDiscord() throws {
-        let installation = try DiscordInstallation.verify(bundle: Self.installed)
+        let installation = try #require(Self.readable)
         #expect(installation.bundle == Self.installed && DiscordProfileChanges.validVersion(installation.version))
-        #expect(installation.approvedExecutables.map(\.path).first == Self.installed + "/Contents/MacOS/Discord" && installation.approvedExecutables.count == 5)
+        #expect(installation.approvedExecutables.map(\.path).first == installation.host + "/Contents/MacOS/Discord" && installation.approvedExecutables.count == 5)
         #expect(try DiscordInstallation.verify(bundle: "/System/Volumes/Data" + Self.installed) == installation)
         #expect(try DiscordInstallation.locate(candidates: [Self.installed, "/nonexistent/Discord.app"]) == installation)
         #expect(throws: KitError.discordAmbiguous()) { try DiscordInstallation.locate(candidates: [Self.installed, Self.installed]) }

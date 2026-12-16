@@ -127,6 +127,23 @@ import Testing
         #expect((try PeerAdmission(approved: [Self.sleeper, Self.netcat], readyTime: ready)).permits(clientPort: client.clientPort, gatePort: gate.port))
     }
 
+    /// Discord's host moves to another folder when it updates: the gate then admits the new executables only.
+    @Test func replacesTheApprovedExecutables() throws {
+        let gate = try TCPListener()
+        let admission = try PeerAdmission(approved: [Self.sleeper], readyTime: Date())
+        let client = try Self.connectNetcat(to: gate)
+        defer {
+            close(client.accepted)
+            Self.stop(client.process)
+        }
+        #expect(admission.refusal(clientPort: client.clientPort, gatePort: gate.port) == .noHolder)
+        #expect(throws: PeerAdmission.ConfigurationError.noExecutables) { try admission.approve([]) }
+        try admission.approve([Self.netcat])
+        #expect(admission.permits(clientPort: client.clientPort, gatePort: gate.port))
+        try admission.approve([Self.sleeper])
+        #expect(!admission.permits(clientPort: client.clientPort, gatePort: gate.port) && !admission.permits(pid: client.process.processIdentifier))
+    }
+
     /// A connection that no candidate holds is refused without retries, so that each connection of another local user
     /// cannot hold a gate slot through three 10 ms pauses. The fastest of five refusals is measured.
     @Test func refusesAConnectionNoCandidateHoldsAtOnce() throws {
