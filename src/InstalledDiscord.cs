@@ -18,6 +18,7 @@ namespace DiscordAccess
         private const int SettingsLimit = 1024 * 1024;
         private const int EntryLimit = 16384;
         private const int HookLimit = 65536;
+        private const int FirstRunSchema = 4;
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         private static readonly string[] SettingKeys = { "UPDATE_ENDPOINT", "NEW_UPDATE_ENDPOINT" };
         private string sessionRoot, journalPath, hookPath, settingsPath, installationRoot, legacyRoot, externalProxy;
@@ -96,10 +97,11 @@ namespace DiscordAccess
             Require(Path.Combine(app, "resources", "app.asar"));
             if (!Directory.Exists(result.ProfilePath)) throw MissingModule();
             string modules = Path.Combine(app, "modules"); Require(modules);
-            if (!Directory.Exists(modules)) throw MissingModule();
+            if (File.Exists(modules)) throw Unsupported();
             var entries = new List<object>();
             var expected = new Dictionary<int, byte[]>();
-            foreach (string directory in Directory.GetDirectories(modules, "discord_desktop_core-*"))
+            foreach (string directory in Directory.Exists(modules)
+                ? Directory.GetDirectories(modules, "discord_desktop_core-*") : new string[0])
             {
                 Require(directory);
                 Match match = Regex.Match(Path.GetFileName(directory), @"\Adiscord_desktop_core-([1-9][0-9]{0,9})\z");
@@ -115,24 +117,33 @@ namespace DiscordAccess
                 expected.Add(module, entry);
                 if (entries.Count > 16) throw Unsupported();
             }
-            if (entries.Count == 0) throw MissingModule();
-            byte[] hook = HookResource();
+            // The official updater needs the bridge to fetch the very first core.
+            // Never create a module or treat a partial core as an empty install.
+            bool firstRun = entries.Count == 0;
+            if (firstRun) result.RequireFirstRun();
             EnsurePrivateDirectory(result.sessionRoot);
             // A protected session directory does not prove an existing child
             // private. Check before reading, including same-byte hook reuse.
-            byte[] previousHook = File.Exists(result.hookPath) ? ReadPrivate(result.hookPath, HookLimit) : null;
+            byte[] previousHook = !firstRun && File.Exists(result.hookPath) ? ReadPrivate(result.hookPath, HookLimit) : null;
             result.journal = new Dictionary<string, object> {
-                { "schema", externalProxy == null ? 2 : 3 }, { "root", result.installationRoot }, { "version", result.Version },
+                { "schema", firstRun ? FirstRunSchema : (externalProxy == null ? 2 : 3) },
+                { "root", result.installationRoot }, { "version", result.Version },
                 { "entries", entries.ToArray() }, { "configured", false }
             };
             if (externalProxy != null)
             {
-                result.journal["mode"] = "external";
+                result.journal["mode"] = firstRun ? "first-run" : "external";
                 result.journal["proxy_url"] = externalProxy;
             }
-            result.SaveJournal(null);
+            result.SaveJournal(null, result.journal);
+            if (firstRun)
+            {
+                if (log != null) log("First run: desktop core not installed. Preparing the update bridge without an attachment hook.");
+                return result;
+            }
             try
             {
+                byte[] hook = HookResource();
                 Replace(result.hookPath, previousHook, hook);
                 result.hookLease = PrivateFileTrust.ReadLease(result.hookPath);
                 if (!Same(ReadStream(result.hookLease, HookLimit), hook)) throw Conflict();
@@ -146,6 +157,26 @@ namespace DiscordAccess
             }
             if (log != null) log("Temporary connection support was prepared for the installed Discord.");
             return result;
+        }
+
+        private void RequireFirstRun()
+        {
+            string app = Path.GetDirectoryName(Image);
+            string modules = Path.Combine(app, "modules");
+            string marker = Path.Combine(ProfilePath, Version, ".first-run");
+            string updater = Path.Combine(app, "updater.node");
+            string manifest = Path.Combine(app, "resources", "bootstrap", "manifest.json");
+            Require(modules); Require(marker); Require(updater); Require(manifest);
+            object core;
+            if (externalProxy == null || !File.Exists(marker) || !File.Exists(updater) || !File.Exists(manifest) ||
+                !Same(Read(marker, 16), Utf8.GetBytes("true")) ||
+                !Object(Read(manifest, 16384)).TryGetValue("discord_desktop_core", out core) || !Equals(core, 0))
+                throw MissingModule();
+            // An inaccessible or partially populated directory is not evidence
+            // of a clean install. Only an absent or empty module tree qualifies.
+            if (Directory.EnumerateFileSystemEntries(app, "modules").Any() &&
+                (!Directory.Exists(modules) || Directory.EnumerateFileSystemEntries(modules).Any()))
+                throw MissingModule();
         }
 
         private static InstalledDiscord Create(string image, string installedRoot, string profile, string session, string legacyRoot)
@@ -187,20 +218,25 @@ namespace DiscordAccess
                 if (Equals(journal["new_legacy"], legacy) && Equals(journal["new_modern"], modern)) return;
                 throw Conflict();
             }
+            if ((int)journal["schema"] == FirstRunSchema) RequireFirstRun();
             byte[] current = File.Exists(settingsPath) ? Read(settingsPath, SettingsLimit) : null;
             var settings = current == null ? new Dictionary<string, object>() : Object(current);
-            journal["configured"] = true;
-            journal["new_legacy"] = legacy; journal["new_modern"] = modern;
+            // Publish the new state in memory only after both writes succeed.
+            var next = new Dictionary<string, object>(journal);
+            next["configured"] = true;
+            next["new_legacy"] = legacy; next["new_modern"] = modern;
             for (int i = 0; i < SettingKeys.Length; i++)
             {
                 object old;
                 bool exists = settings.TryGetValue(SettingKeys[i], out old);
-                journal["had_" + i] = exists;
-                if (exists) journal["old_" + i] = old;
+                next["had_" + i] = exists;
+                if (exists) next["old_" + i] = old;
             }
-            SaveJournal(ReadPrivate(journalPath, SettingsLimit));
+            // A changed journal must not become the expected prepared state.
+            SaveJournal(Json(journal), next);
             settings[SettingKeys[0]] = legacy; settings[SettingKeys[1]] = modern;
             Replace(settingsPath, current, Json(settings));
+            journal = next;
         }
 
         internal void Restore()
@@ -286,12 +322,12 @@ namespace DiscordAccess
         {
             var result = Object(bytes);
             object schema, savedVersion, entries, configured;
-            if (!result.TryGetValue("schema", out schema) || !(schema is int) || ((int)schema != 1 && (int)schema != 2 && (int)schema != 3) ||
+            if (!result.TryGetValue("schema", out schema) || !(schema is int) || (int)schema < 1 || (int)schema > FirstRunSchema ||
                 !result.TryGetValue("version", out savedVersion) || !Equals(savedVersion, version) ||
                 !result.TryGetValue("entries", out entries) || !(entries is object[]) ||
                 !result.TryGetValue("configured", out configured) || !(configured is bool)) throw Conflict();
             var records = (object[])entries; var modules = new HashSet<int>();
-            if (records.Length == 0 || records.Length > 16) throw Conflict();
+            if ((int)schema == FirstRunSchema ? records.Length != 0 : records.Length < 1 || records.Length > 16) throw Conflict();
             foreach (object item in records)
             {
                 var record = item as Dictionary<string, object>;
@@ -304,7 +340,7 @@ namespace DiscordAccess
             }
             var allowed = new HashSet<string>(new[] { "schema", "version", "entries", "configured" }, StringComparer.Ordinal);
             if ((int)schema >= 2) allowed.Add("root");
-            if ((int)schema == 3)
+            if ((int)schema >= 3)
             {
                 JournalProxy(result);
                 allowed.Add("mode"); allowed.Add("proxy_url");
@@ -352,7 +388,7 @@ namespace DiscordAccess
         {
             if ((int)saved["schema"] < 3) return null;
             object mode, proxy;
-            if (!saved.TryGetValue("mode", out mode) || !Equals(mode, "external") ||
+            if (!saved.TryGetValue("mode", out mode) || !Equals(mode, (int)saved["schema"] == FirstRunSchema ? "first-run" : "external") ||
                 !saved.TryGetValue("proxy_url", out proxy) || !(proxy is string)) throw Conflict();
             ValidateProxy((string)proxy);
             return (string)proxy;
@@ -414,11 +450,11 @@ namespace DiscordAccess
                 "  try { require(" + Serializer().Serialize(hookPath) + "); } catch (_) {}\n" +
                 "}\n" + OfficialEntry + "\n");
         }
-        private void SaveJournal(byte[] expected)
+        private void SaveJournal(byte[] expected, Dictionary<string, object> next)
         {
             EnsurePrivateDirectory(sessionRoot, false);
             if (File.Exists(journalPath)) using (PrivateFileTrust.ReadLease(journalPath)) { }
-            Replace(journalPath, expected, Json(journal));
+            Replace(journalPath, expected, Json(next));
             using (PrivateFileTrust.ReadLease(journalPath)) { }
         }
         private static bool Original(byte[] bytes)
@@ -609,6 +645,91 @@ namespace DiscordAccess
             try
             {
                 assert(!Pending(session), "A missing session was reported as pending recovery.");
+                string marker = Path.Combine(profile, "1.2.3", ".first-run");
+                string bootstrap = Directory.CreateDirectory(Path.Combine(resources, "bootstrap")).FullName;
+                string manifest = Path.Combine(bootstrap, "manifest.json");
+                string updater = Path.Combine(app, "updater.node");
+                File.WriteAllText(manifest, "{\"discord_desktop_core\":0}");
+                string parked = Path.Combine(app, "pending-modules");
+                Directory.Move(moduleRoot, parked);
+                rejects(() => prepareExternal(), "Missing modules without a first-run marker were accepted.");
+                File.WriteAllText(marker, "false");
+                rejects(() => prepareExternal(), "A false first-run marker was accepted.");
+                File.WriteAllText(marker, "true");
+                rejects(() => prepare(), "A non-external session started without modules.");
+                File.Move(updater, updater + ".pending");
+                rejects(() => prepareExternal(), "Missing updater accepted.");
+                File.Move(updater + ".pending", updater);
+                File.Delete(manifest);
+                rejects(() => prepareExternal(), "Missing bootstrap manifest accepted.");
+                foreach (string invalid in new[] { "{}", "{", "{\"discord_desktop_core\":1}",
+                    "{\"discord_desktop_core\":\"0\"}", new string(' ', 16385) })
+                {
+                    File.WriteAllText(manifest, invalid);
+                    rejects(() => prepareExternal(), "Invalid bootstrap manifest was accepted.");
+                }
+                File.WriteAllText(manifest, "{\"discord_desktop_core\":0}");
+                assert(!File.Exists(journalPath), "Invalid first-run evidence created a journal.");
+                File.Delete(settingsPath);
+                var first = prepareExternal();
+                assert(!File.Exists(first.hookPath) && !Directory.Exists(moduleRoot), "First run created executable support.");
+                first.Dispose();
+                RecoverCore(installed, profile, session, log.Add);
+                assert(!File.Exists(journalPath) && !File.Exists(settingsPath), "Interrupted preparation created settings.");
+                Directory.CreateDirectory(moduleRoot);
+                first = prepareExternal();
+                string partial = Path.Combine(moduleRoot, "discord_desktop_core-1");
+                Directory.CreateDirectory(partial);
+                rejects(() => first.Configure(legacy, modern), "First run ignored a newly arrived module.");
+                first.Restore();
+                rejects(() => prepareExternal(), "Incomplete installation treated as a clean first run.");
+                assert(!File.Exists(settingsPath) && !File.Exists(journalPath), "Partial module triggered configuration.");
+                Directory.Delete(partial);
+                first = prepareExternal();
+                byte[] preparedBytes = File.ReadAllBytes(journalPath);
+                File.WriteAllText(journalPath, "{}");
+                rejects(() => first.Configure(legacy, modern), "Configure overwrote a changed journal.");
+                assert(File.ReadAllText(journalPath) == "{}" && !File.Exists(settingsPath), "Changed recovery evidence lost.");
+                File.WriteAllBytes(journalPath, preparedBytes);
+                first.Configure(legacy, modern);
+                var firstSettings = Object(File.ReadAllBytes(settingsPath));
+                assert(Equals(firstSettings["NEW_UPDATE_ENDPOINT"], modern) && Equals(firstSettings["UPDATE_ENDPOINT"], legacy),
+                    "First run did not configure both endpoints.");
+                var firstRecord = Object(File.ReadAllBytes(journalPath));
+                assert(Equals(firstRecord["schema"], FirstRunSchema) && PendingRecoveryRootCore(installed, session) == installed,
+                    "First-run recovery root was not recorded.");
+                firstRecord["entries"] = new object[] { new Dictionary<string, object> {
+                    { "module", 1 }, { "original", Convert.ToBase64String(originals[0]) } } };
+                rejects(() => ValidateJournal(Json(firstRecord), "1.2.3", installed, installed), "First run accepted a module record.");
+                firstRecord["entries"] = new object[0]; firstRecord["mode"] = "external";
+                rejects(() => ValidateJournal(Json(firstRecord), "1.2.3", installed, installed), "First run accepted a different mode.");
+                firstRecord["schema"] = 3;
+                rejects(() => ValidateJournal(Json(firstRecord), "1.2.3", installed, installed), "Empty regular journal accepted.");
+                firstSettings["theme"] = "edited";
+                firstSettings["UPDATE_ENDPOINT"] = "https://fixture.invalid/user";
+                File.WriteAllBytes(settingsPath, Json(firstSettings));
+                rejects(first.Restore, "Conflicting first-run preference was overwritten.");
+                var kept = Object(File.ReadAllBytes(settingsPath));
+                assert(File.Exists(journalPath) && Equals(kept["theme"], "edited") &&
+                    Equals(kept["UPDATE_ENDPOINT"], firstSettings["UPDATE_ENDPOINT"]) && !kept.ContainsKey("NEW_UPDATE_ENDPOINT"),
+                    "First-run rollback discarded preferences or retained the other endpoint.");
+                kept.Remove("UPDATE_ENDPOINT"); File.WriteAllBytes(settingsPath, Json(kept));
+                first.Restore();
+                assert(!Pending(session), "First-run conflict resolution kept the journal.");
+                Directory.Delete(moduleRoot);
+                File.WriteAllBytes(settingsPath, Json(initial));
+                first = prepareExternal(); first.Configure(legacy, modern);
+                first.Dispose();
+                Directory.Move(parked, moduleRoot);
+                RecoverCore(installed, profile, session, log.Add);
+                assert(JsonEqual(Object(File.ReadAllBytes(settingsPath)), initial) && !File.Exists(journalPath),
+                    "First-run recovery did not restore settings.");
+                assert(entryPaths.Select((path, i) => Same(File.ReadAllBytes(path), originals[i])).All(x => x),
+                    "First-run recovery modified newly installed modules.");
+                File.Move(entryPaths[0], entryPaths[0] + ".pending");
+                rejects(() => prepareExternal(), "A partial core was accepted on first run.");
+                File.Move(entryPaths[0] + ".pending", entryPaths[0]);
+                File.Delete(marker);
                 byte[] beforeSettings = File.ReadAllBytes(settingsPath);
                 var instance = prepare();
                 assert(instance.Image == image && instance.ProfilePath == profile && instance.Version == "1.2.3", "Installed identity or normal profile changed.");
