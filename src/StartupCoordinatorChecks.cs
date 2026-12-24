@@ -168,7 +168,8 @@ namespace DiscordAccess
             assert(access.Enabled && env.Runs[StartupCoordinator.RunName].Command.Contains(MovedHelper), "Explicit package move did not safely replace its own registration.");
             assert(!env.Runs.ContainsKey("Discord"), "Package move left duplicate official startup.");
 
-            foreach (string command in new[] { "\"" + Root + "\\Update.exe\" --processStart Discord.exe --proxy-server=evil",
+            foreach (string command in new[] { "\"" + Root + "\\Discord.exe\" --processStart Discord.exe --process-start-args \"--start-inactive --unexpected\"",
+                "\"" + Root + "\\Update.exe\" --processStart Discord.exe --proxy-server=evil",
                 "\"" + Root + "\\Unknown.exe\"", "\"" + Root + "\\Discord.exe\" --user-data-dir=Other", "cmd.exe /c \"" + Root + "\\Discord.exe\"",
                 "\"" + Root + "\\app-1.0.10\\Discord.exe\" --unsupported" })
             {
@@ -176,13 +177,44 @@ namespace DiscordAccess
                 reject(access.EnsureEnabled, "Unsupported selected installation startup command was accepted.");
                 assert(env.RegistryWrites == 0 && env.Journal == null, "Unsupported startup mutated registrations.");
             }
-            foreach (string command in new[] { "\"" + Root + "\\Discord.exe\"", "\"" + Root + "\\app-1.0.10\\Discord.exe\" --start-minimized",
+            foreach (string command in new[] { "\"" + Root + "\\Discord.exe\" --processStart Discord.exe --process-start-args \"--start-inactive\"",
+                "\"" + Root + "\\Discord.exe\"", "\"" + Root + "\\app-1.0.10\\Discord.exe\" --start-minimized",
                 "\"" + Root + "\\Update.exe\" --processStart \"Discord.exe\" --process-start-args \"--start-minimized\"" })
             {
                 env = Fresh(false); env.Runs["Discord"] = Discord(command); access = Open(env); access.EnsureEnabled();
                 assert(access.ShouldLaunchDiscord, "Supported official startup layout was refused.");
                 access.SetEnabled(false); assert(env.Runs["Discord"].Command == command, "Supported command was not restored byte-for-byte.");
+                access = Open(env);
+                assert(!access.AfterConnection(false) && !access.Enabled && env.Runs["Discord"].Command == command &&
+                    !Encoding.UTF8.GetString(env.Journal).Contains("--start-"), "Opt-out retained an obsolete command or re-enabled startup.");
             }
+            string inactive = "\"" + Root + "\\Discord.exe\" --processStart Discord.exe --process-start-args \"--start-inactive\"";
+            foreach (string disabled in new[] { "Discord", StartupCoordinator.RunName })
+            {
+                env = Fresh(false); env.Runs["Discord"] = Discord(inactive); access = Open(env);
+                assert(!access.AfterConnection(false), "A manual connection requested an automatic launch.");
+                access = Open(env);
+                assert(access.StartupIntent() && access.AfterConnection(true), "Verified startup was lost on restart.");
+                env.Approvals[disabled] = Approval(3);
+                writes = env.RegistryWrites;
+                assert(!access.AfterConnection(true) && env.RegistryWrites == writes, "Late startup disable was ignored.");
+            }
+            env = Fresh(false); env.Runs["Discord"] = Discord(inactive); access = Open(env); access.EnsureEnabled();
+            assert(access.StartupIntent(), "Missing startup intent.");
+            env.Runs["Discord"] = Discord(); writes = env.RegistryWrites;
+            reject(() => access.AfterConnection(true), "Concurrent startup triggered a second launch.");
+            assert(env.RegistryWrites == writes, "Automatic launch overwrote a concurrent registration.");
+            reject(() => access.SetEnabled(false), "Restore discarded the changed command.");
+            assert(Encoding.UTF8.GetString(env.Journal).Contains("--start-inactive"), "Restore conflict discarded recovery evidence.");
+            env = Fresh(false); env.Runs["Discord"] = Discord(inactive); access = Open(env); access.EnsureEnabled();
+            byte[] retained = env.Journal.ToArray();
+            access.SetEnabled(false);
+            env.Journal = retained; ChangeJournal(env, value => value["Phase"] = "disabled");
+            writes = env.RegistryWrites;
+            Open(env).SetEnabled(false);
+            assert(env.RegistryWrites == writes && env.Runs["Discord"].Command == inactive &&
+                !Encoding.UTF8.GetString(env.Journal).Contains("--start-inactive") && !Open(env).Enabled,
+                "Explicit restore left a stale command or rewrote the user's already restored registration.");
             env = Fresh(true); env.Others.Add(Discord()); access = Open(env);
             reject(access.EnsureEnabled, "Enabled machine/startup-folder Discord launch was ignored.");
             assert(env.RegistryWrites == 0 && env.Journal == null, "Unsupported startup source mutated current-user startup.");

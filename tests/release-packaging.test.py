@@ -5,6 +5,7 @@ import base64
 import hashlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import stat
 import struct
@@ -218,6 +219,28 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(checks.release_version("4.21.1"), ("4.21.1", "4.21.1.0"))
         for version in ("4.21-rc1", "04.21", "4.65536", "4.21.0.0"):
             with self.assertRaises(ValueError): checks.release_version(version)
+
+    def test_app_must_be_rebuilt_when_icon_changes(self):
+        src = self.root / "src"
+        src.mkdir()
+        (self.root / "bridge").mkdir()
+        for name in ("Build.cmd", "build-production.rsp", "bridge/attachment-download.cjs", "src/DiscordAccess.ico"):
+            (self.root / name).write_bytes(b"\n")
+        (src / "AssemblyInfo.cs").write_text(
+            '[assembly: AssemblyVersion("1.2.3.0")]\n[assembly: AssemblyFileVersion("1.2.3.0")]\n'
+            '[assembly: AssemblyInformationalVersion("1.2.3")]\n', encoding="utf-8")
+        (src / "app.manifest").write_text('<assemblyIdentity version="1.2.3.0"/>', encoding="utf-8")
+        engine_sha = "a" * 64
+        image = engine_sha.encode("utf-16le")
+        app = self.root / "DiscordAccess.exe"
+        app.write_bytes(image)
+        info = types.SimpleNamespace(returncode=0, stdout='{"file":"1.2.3.0","product":"1.2.3"}')
+        with patch.object(release.subprocess, "run", return_value=info):
+            release.fresh_app(self.root, "1.2.3", image, engine_sha)
+            later = app.stat().st_mtime_ns + 2_000_000_000
+            os.utime(src / "DiscordAccess.ico", ns=(later, later))
+            with self.assertRaisesRegex(ValueError, "predates a build input"):
+                release.fresh_app(self.root, "1.2.3", image, engine_sha)
 
     def test_pe_amd64_header_validation_is_inert(self):
         image = bytearray(512); image[:2] = b"MZ"; struct.pack_into("<I", image, 0x3c, 128); image[128:132] = b"PE\0\0"

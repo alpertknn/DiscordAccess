@@ -24,6 +24,7 @@ namespace DiscordAccess
         private sealed class TrayContext : ApplicationContext
         {
             private readonly Control dispatcher = new Control();
+            private readonly Icon trayIcon;
             private readonly NotifyIcon icon = new NotifyIcon();
             private readonly ContextMenuStrip menu = new ContextMenuStrip();
             private readonly ToolStripMenuItem status = new ToolStripMenuItem("Connecting...");
@@ -64,7 +65,9 @@ namespace DiscordAccess
                 open.Enabled = diagnosis.Enabled = retry.Enabled = false;
                 menu.Items.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), open, retry, diagnosis,
                     new ToolStripSeparator(), automatic, quit });
-                icon.Icon = SystemIcons.Application;
+                try { trayIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+                catch (Exception) { SessionLog.Write("Could not load the tray icon. Using the Windows application icon."); }
+                icon.Icon = trayIcon ?? SystemIcons.Application;
                 icon.Text = "DiscordAccess — connecting";
                 icon.ContextMenuStrip = menu;
                 icon.Visible = true;
@@ -133,17 +136,13 @@ namespace DiscordAccess
                         Connect = current.ConnectAsync, Disconnect = current.DisconnectAsync, Dispose = current.Dispose,
                         OpenDiscord = current.OpenDiscordAsync, Ready = () => current.Active, Running = Controller.InstalledClientRunning
                     });
-                    // Registration is attempted only after the connection works.
-                    // Later launches respect the user's persisted off preference.
+                    // Only coordinate startup once the connection is ready.
                     await lifecycle.ConnectAsync(false);
                     if (closing) return;
-                    startup.EnsureEnabled();
-                    automatic.Checked = startup.Enabled;
-                    if (startupLaunch && !startupConsumed)
-                    {
-                        startupLaunch = false; startupConsumed = true;
-                        await lifecycle.OpenAsync();
-                    }
+                    bool requested = startupLaunch && !startupConsumed;
+                    startupLaunch = false;
+                    if (requested) startupConsumed = true;
+                    if (startup.AfterConnection(requested)) await lifecycle.OpenAsync();
                     status.Text = "Connection ready";
                     icon.Text = "DiscordAccess — connection ready";
                     if (!String.IsNullOrEmpty(startup.Status)) SessionLog.Write(startup.Status);
@@ -284,7 +283,9 @@ namespace DiscordAccess
                     if (openSignal != null) openSignal.Dispose();
                     if (statusSignal != null) statusSignal.Dispose();
                     if (sessionWindow != null) sessionWindow.Dispose();
-                    icon.Visible = false; icon.Dispose(); menu.Dispose(); dispatcher.Dispose();
+                    icon.Visible = false; icon.Dispose();
+                    if (trayIcon != null) trayIcon.Dispose();
+                    menu.Dispose(); dispatcher.Dispose();
                 }
                 base.Dispose(disposing);
             }

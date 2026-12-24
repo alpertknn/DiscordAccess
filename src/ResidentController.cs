@@ -86,6 +86,7 @@ namespace DiscordAccess
                 launchArguments = "--proxy-server=" + proxy + " --proxy-bypass-list=" + NativeProcess.Quote("127.0.0.1;localhost") + " --disable-quic";
                 integration = InstalledDiscord.PrepareExternal(image.Path, proxy, log);
                 integration.Configure(bridge.LegacyEndpoint, bridge.NewEndpoint);
+                log("Update bridge configured for the verified Discord installation.");
                 var approved = new List<string> { image.Path };
                 foreach (string name in new[] { "Discord.exe", "Update.exe" })
                 {
@@ -99,6 +100,7 @@ namespace DiscordAccess
                 if (observed.Engine.HasExited) throw new IOException("Engine exited");
                 active = true;
                 shortcutRefresh = new Timer(RefreshShortcuts, observed, 500, 1000);
+                log("Connection ready. Local proxy active.");
                 changed(true, "Connection ready; Discord can be opened from its official icon.");
             }
             catch (Exception ex)
