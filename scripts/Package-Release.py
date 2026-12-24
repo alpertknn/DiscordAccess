@@ -60,7 +60,8 @@ def fresh_app(repo: Path, version: str, executable: bytes, engine_sha: str) -> d
     versions = checks.parse_json(result.stdout.encode("utf-8"))
     if versions != {"file": file_version, "product": product}:
         raise ValueError("Fresh production app does not have the requested final release version")
-    inputs = ["Build.cmd", "build-production.rsp", "src/app.manifest", "bridge/attachment-download.cjs"]
+    inputs = ["Build.cmd", "build-production.rsp", "src/app.manifest", "src/DiscordAccess.ico",
+              "bridge/attachment-download.cjs"]
     response = checks.read(repo / "build-production.rsp", repo).decode("utf-8-sig")
     for line in response.splitlines():
         if not line.strip():
