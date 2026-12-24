@@ -22,7 +22,7 @@ namespace DiscordAccess
         private const int JournalLimit = 32768;
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         private static readonly Regex AppFolder = new Regex(@"\Aapp-[0-9]+(?:\.[0-9]+){1,3}\z", RegexOptions.CultureInvariant);
-        private static readonly Regex UpdaterArguments = new Regex("\\A--processStart[ \\t]+(?:Discord\\.exe|\"Discord\\.exe\")(?:[ \\t]+--process-start-args[ \\t]+(?:\"--start-minimized\"|--start-minimized))?\\z", RegexOptions.CultureInvariant);
+        private static readonly Regex UpdaterArguments = new Regex("\\A--processStart[ \\t]+(?:Discord\\.exe|\"Discord\\.exe\")(?:[ \\t]+--process-start-args[ \\t]+(?:\"--start-(?:minimized|inactive)\"|--start-(?:minimized|inactive)))?\\z", RegexOptions.CultureInvariant);
 
         internal sealed class RunEntry
         {
@@ -114,8 +114,16 @@ namespace DiscordAccess
         internal static StartupCoordinator CreateForChecks(IEnvironment environment, string helper, string root, string[] options)
         { return new StartupCoordinator(environment, helper, root, options, null); }
 
-        // The host calls this once only when HasPreference is false. A disabled
-        // preference is retained, including after --restore, across later runs.
+        // Connection preparation can outlive the startup preference. Recheck
+        // before a queued launch and leave independent registrations untouched.
+        internal bool AfterConnection(bool launchRequested)
+        {
+            if (launchRequested) return StartupIntent();
+            EnsureEnabled();
+            return false;
+        }
+
+        // A disabled preference is retained across later runs, including after --restore.
         internal void EnsureEnabled()
         {
             if (record != null)
@@ -279,7 +287,10 @@ namespace DiscordAccess
             if (conflict) throw Conflict();
             // StartupApproved was never written. Any independently changed
             // enable/disable preference therefore remains exactly as it is.
-            record.Phase = "disabled"; Save();
+            // The restored command now belongs to Discord. Retain only the
+            // opt-out so older readers need not parse newer launcher flags.
+            record = new Record { Schema = 1, Phase = "disabled", Options = new string[0] };
+            Save();
             if (log != null) log("DiscordAccess Windows startup was turned off; the original startup entry of the official Discord was restored.");
         }
 

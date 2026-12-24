@@ -133,17 +133,13 @@ namespace DiscordAccess
                         Connect = current.ConnectAsync, Disconnect = current.DisconnectAsync, Dispose = current.Dispose,
                         OpenDiscord = current.OpenDiscordAsync, Ready = () => current.Active, Running = Controller.InstalledClientRunning
                     });
-                    // Registration is attempted only after the connection works.
-                    // Later launches respect the user's persisted off preference.
+                    // Only coordinate startup once the connection is ready.
                     await lifecycle.ConnectAsync(false);
                     if (closing) return;
-                    startup.EnsureEnabled();
-                    automatic.Checked = startup.Enabled;
-                    if (startupLaunch && !startupConsumed)
-                    {
-                        startupLaunch = false; startupConsumed = true;
-                        await lifecycle.OpenAsync();
-                    }
+                    bool requested = startupLaunch && !startupConsumed;
+                    startupLaunch = false;
+                    if (requested) startupConsumed = true;
+                    if (startup.AfterConnection(requested)) await lifecycle.OpenAsync();
                     status.Text = "Connection ready";
                     icon.Text = "DiscordAccess — connection ready";
                     if (!String.IsNullOrEmpty(startup.Status)) SessionLog.Write(startup.Status);
