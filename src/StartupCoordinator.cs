@@ -256,7 +256,13 @@ namespace DiscordAccess
                 }
                 Save(); return;
             }
-            if (record.Phase == "disabled") return;
+            if (record.Phase == "disabled")
+            {
+                // Explicit restore may revisit a record written by a build
+                // that retained the original command after restoring it.
+                if (record.OriginalCommand != null) SaveOptOut();
+                return;
+            }
             record.Phase = "restoring"; Save();
             bool conflict = false;
             RunEntry original = OriginalEntry(record);
@@ -289,9 +295,16 @@ namespace DiscordAccess
             // enable/disable preference therefore remains exactly as it is.
             // The restored command now belongs to Discord. Retain only the
             // opt-out so older readers need not parse newer launcher flags.
-            record = new Record { Schema = 1, Phase = "disabled", Options = new string[0] };
-            Save();
+            SaveOptOut();
             if (log != null) log("DiscordAccess Windows startup was turned off; the original startup entry of the official Discord was restored.");
+        }
+
+        private void SaveOptOut()
+        {
+            Record previous = record;
+            record = new Record { Schema = 1, Phase = "disabled", Options = new string[0] };
+            try { Save(); }
+            catch { record = previous; throw; }
         }
 
         private void RequireUnsupportedAbsent(string selectedRoot)

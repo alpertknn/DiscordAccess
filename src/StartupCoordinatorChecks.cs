@@ -206,6 +206,15 @@ namespace DiscordAccess
             assert(env.RegistryWrites == writes, "Automatic launch overwrote a concurrent registration.");
             reject(() => access.SetEnabled(false), "Restore discarded the changed command.");
             assert(Encoding.UTF8.GetString(env.Journal).Contains("--start-inactive"), "Restore conflict discarded recovery evidence.");
+            env = Fresh(false); env.Runs["Discord"] = Discord(inactive); access = Open(env); access.EnsureEnabled();
+            byte[] retained = env.Journal.ToArray();
+            access.SetEnabled(false);
+            env.Journal = retained; ChangeJournal(env, value => value["Phase"] = "disabled");
+            writes = env.RegistryWrites;
+            Open(env).SetEnabled(false);
+            assert(env.RegistryWrites == writes && env.Runs["Discord"].Command == inactive &&
+                !Encoding.UTF8.GetString(env.Journal).Contains("--start-inactive") && !Open(env).Enabled,
+                "Explicit restore left a stale command or rewrote the user's already restored registration.");
             env = Fresh(true); env.Others.Add(Discord()); access = Open(env);
             reject(access.EnsureEnabled, "Enabled machine/startup-folder Discord launch was ignored.");
             assert(env.RegistryWrites == 0 && env.Journal == null, "Unsupported startup source mutated current-user startup.");
